@@ -395,21 +395,11 @@ exportCohortIncidence <- function(
   for (tableIndex in seq_along(sourceTableNames)) {
     tableName <- sourceTableNames[[tableIndex]]
     tableData <- executeResults[[tableName]]
-    rowCount <- tableData %>%
-      dplyr::count() %>%
-      dplyr::pull()
-    formattedRowCount <- format(
-      rowCount,
-      big.mark = ",",
-      scientific = FALSE,
-      trim = TRUE
-    )
-
     outputTableName <- SqlRender::snakeCaseToCamelCase(tableName)
     ParallelLogger::logInfo(
       "Preparing CohortIncidence table ", tableIndex, " of ",
       length(sourceTableNames), ": ", tableName, " -> ", outputTableName,
-      " (", formattedRowCount, " rows, ", ncol(tableData), " columns)"
+      " (", ncol(tableData), " columns)"
     )
 
     tableData <- tableData %>%

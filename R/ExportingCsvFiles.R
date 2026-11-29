@@ -117,8 +117,9 @@ exportAndromedaSubfilesToCsv <- function(
         if(!is.null(andromeda[[table]])){
           # export the table to a csv file
 
-          # remove redundant cov_ref and analysis_ref
-          andromeda[[table]] <- removeRedundant(
+          # remove redundant cov_ref and analysis_ref; removeRedundant updates
+          # andromeda in place, so its result must not be re-assigned here
+          removeRedundant(
             andromeda = andromeda,
             tableName = table,
             csvTrackerFile = csvTrackerFile
@@ -231,6 +232,12 @@ removeRedundant <- function(
     tableName,
     csvTrackerFile
 ){
+
+  # Only analysisRef and covariateRef are de-duplicated. Return other tables
+  # untouched; the caller must not re-assign them (that copies the table in DuckDB).
+  if (!tableName %in% c("analysisRef", "covariateRef")) {
+    return(andromeda[[tableName]])
+  }
 
   tracker <- readRDS(csvTrackerFile)
 
