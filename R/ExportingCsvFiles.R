@@ -107,6 +107,8 @@ exportAndromedaSubfilesToCsv <- function(
       andromeda <- Andromeda::loadAndromeda(
         fileName = file.path(executionPath, folderName, 'result')
       )
+      message(paste0('Loaded andromeda result at ', file.path(executionPath, folderName),
+                     ' with tables: ', paste(names(andromeda), collapse = ', ')))
 
       tryCatch({
         for (table in tablesToExport) {
@@ -126,9 +128,18 @@ exportAndromedaSubfilesToCsv <- function(
           )
 
           # get row count
+          message(paste0('Exporting table ', table, ' from ', folderName))
           rowCount <- andromeda[[table]] %>% dplyr::count() %>% dplyr::pull()
+          message(paste0(
+            'Table ', table, ' has ',
+            format(rowCount, big.mark = ',', scientific = FALSE, trim = TRUE), ' rows'
+          ))
+          tableStart <- Sys.time()
 
           if(rowCount > 0){
+            batchCounter <- 0
+            rowsWritten <- 0
+            totalBatches <- ceiling(rowCount / batchSize)
             Andromeda::batchApply(
               tbl = andromeda[[table]],
               fun = function(data) {
@@ -151,10 +162,22 @@ exportAndromedaSubfilesToCsv <- function(
                   append = file.exists(file.path(outputFolder, paste0(csvFilePrefix, tableToExport,".csv")))
                 )
 
+                # log the first batch and then every 50th to keep the log readable
+                batchCounter <<- batchCounter + 1
+                rowsWritten <<- rowsWritten + nrow(data)
+                if (batchCounter == 1 || batchCounter %% 50 == 0 || batchCounter == totalBatches) {
+                  message(paste0(
+                    'Table ', table, ': wrote batch ', batchCounter, ' of ~', totalBatches, ' (',
+                    format(rowsWritten, big.mark = ',', scientific = FALSE, trim = TRUE), ' rows, ',
+                    round(as.numeric(difftime(Sys.time(), tableStart, units = 'mins')), 1), ' min)'
+                  ))
+                }
+
                 return(TRUE)
               },
               batchSize = batchSize
             )
+            message(paste0('Finished exporting table ', table))
           } else{
             data <- as.data.frame(andromeda[[table]])
             if(!is.null(colnames(data))){
