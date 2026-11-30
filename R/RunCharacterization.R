@@ -525,8 +525,7 @@ runCharacterizationAnalyses <- function(
           outputFolder = outputDirectory,
           executionPath = executionPath,
           csvFilePrefix = csvFilePrefix,
-          minCellCount = minCellCount,
-          batchSize = 100000
+          minCellCount = minCellCount
         )
       } else{
         message('Export previously completed')
@@ -671,7 +670,6 @@ runCharacterizationAnalyses <- function(
     executionPath = executionPath,
     outputFolder = outputDirectory,
     csvFilePrefix = csvFilePrefix,
-    batchSize = 100000,
     minCellCount = minCellCount
   )
   exportAttrition(

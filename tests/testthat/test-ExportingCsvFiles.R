@@ -167,7 +167,6 @@ test_that("exportAndromedaSubfilesToCsv", {
     executionPath = tempFolderCsv,
     outputFolder = tempFolderCsv2,
     csvFilePrefix = '',
-    batchSize = 100000,
     minCellCount = 0,
     tablesToExport = c("analysisRef", "covariateRef")
   )
@@ -195,7 +194,6 @@ test_that("exportAndromedaSubfilesToCsv", {
     executionPath = tempFolderCsv,
     outputFolder = tempFolderCsv2,
     csvFilePrefix = 'c_',
-    batchSize = 100000,
     minCellCount = 0,
     tablesToExport = c("analysisRef", "covariateRef")
   )
@@ -204,39 +202,11 @@ test_that("exportAndromedaSubfilesToCsv", {
 
 
 
-  # 3) Testing batchSize
+  # 3) Testing minCellCount - censoring of every table is tested below
   exportAndromedaSubfilesToCsv(
     executionPath = tempFolderCsv,
     outputFolder = tempFolderCsv2,
     csvFilePrefix = 'c_',
-    batchSize = 1,
-    minCellCount = 0,
-    tablesToExport = c("analysisRef", "covariateRef")
-  )
-  # make sure two csv files exist
-  testthat::expect_true(sum(c("c_analysis_ref.csv", "c_covariate_ref.csv") %in% dir(tempFolderCsv2)) == 2)
-
-  # make sure nrows are correct
-  analysisRef <- read.csv(file.path(tempFolderCsv2, "c_analysis_ref.csv"))
-  testthat::expect_true(nrow(analysisRef) == 4)
-
-  covRef <- read.csv(file.path(tempFolderCsv2, "c_covariate_ref.csv"))
-  testthat::expect_true(nrow(covRef) == 5) # Not correct
-
-  # check tracker
-  #readRDS(file.path(tempFolderCsv2, 'tracker.rds'))
-
-  # make sure all columns are there
-  testthat::expect_true(sum(colnames(analysisRef) %in% c('analysis_id', 'database_id', 'setting_id')) == 3)
-  testthat::expect_true(sum(colnames(covRef) %in% c('covariate_id', 'database_id', 'setting_id')) == 3)
-
-
-  # 4) Testing minCellCount - will test more extensively below in censorResults test
-  exportAndromedaSubfilesToCsv(
-    executionPath = tempFolderCsv,
-    outputFolder = tempFolderCsv2,
-    csvFilePrefix = 'c_',
-    batchSize = 10,
     minCellCount = 10000,
     tablesToExport = c("analysisRef", "covariateRef", "targetCovariates")
   )
@@ -248,6 +218,78 @@ test_that("exportAndromedaSubfilesToCsv", {
 
   testthat::expect_true(unique(targetCovs$sum_value) == -10000)
   testthat::expect_true(is.na(unique(targetCovs$average_value)))
+
+})
+
+
+test_that("exportAndromedaSubfilesToCsv exports CohortIncidence tables with SQL", {
+
+  executionPath <- file.path(tempdir(), "sqlExportJobs")
+  outputPath <- file.path(tempdir(), "sqlExportResults")
+  withr::defer(unlink(c(executionPath, outputPath), recursive = TRUE, force = TRUE))
+
+  makeIncidence <- function(targetId) {
+    data.frame(
+      refId = 1,
+      sourceName = "db",
+      characterizationTargetId = targetId,
+      tarId = 1,
+      subgroupId = 0,
+      outcomeId = c(1, 2, 3),
+      ageGroupId = 1,
+      genderId = 8507,
+      genderName = "MALE",
+      startYear = 2020,
+      personsAtRiskPe = c(100, 3, 0),
+      personsAtRisk = c(100, 3, 0),
+      personDaysPe = c(5000, 300, 0),
+      personDays = c(5000, 300, 0),
+      personOutcomesPe = c(50, 2, 0),
+      personOutcomes = c(50, 2, 0),
+      outcomesPe = c(60, 2, 0),
+      outcomes = c(60, 2, 0),
+      incidenceProportionP100p = c(50, 66.6666666667, 0),
+      incidenceRateP100py = c(1.2345678901, 0.6666666667, 0),
+      databaseId = 1,
+      settingId = "s"
+    )
+  }
+
+  for (i in 1:2) {
+    dir.create(file.path(executionPath, paste0("job_", i)), recursive = TRUE)
+    andromeda <- Andromeda::andromeda()
+    andromeda$incidenceSummary <- makeIncidence(i)
+    andromeda$targetDef <- data.frame(refId = 1, characterizationTargetId = i, targetName = paste0("t", i))
+    Andromeda::saveAndromeda(andromeda, file.path(executionPath, paste0("job_", i), "result"))
+    Andromeda::close(andromeda)
+  }
+
+  exportAndromedaSubfilesToCsv(
+    executionPath = executionPath,
+    outputFolder = outputPath,
+    csvFilePrefix = "c_",
+    minCellCount = 5,
+    tablesToExport = c("incidenceSummary", "targetDef")
+  )
+
+  lines <- readLines(file.path(outputPath, "c_incidence_summary.csv"))
+  # one header and 3 rows from each of the two job folders
+  testthat::expect_equal(sum(grepl("^ref_id,", lines)), 1)
+  testthat::expect_equal(length(lines), 7)
+  testthat::expect_equal(length(readLines(file.path(outputPath, "c_target_def.csv"))), 3)
+
+  result <- read.csv(file.path(outputPath, "c_incidence_summary.csv"))
+  testthat::expect_equal(nrow(result), 6)
+  # the rows below minCellCount are censored and their rates blanked
+  testthat::expect_equal(result$persons_at_risk[1:3], c(100, -5, 0))
+  testthat::expect_equal(result$outcomes[1:3], c(60, -5, 0))
+  testthat::expect_equal(result$person_outcomes[1:3], c(50, -5, 0))
+  testthat::expect_true(is.na(result$incidence_rate_p_100py[2]))
+  testthat::expect_true(is.na(result$incidence_proportion_p_100p[2]))
+  testthat::expect_equal(result$incidence_rate_p_100py[1], 1.2345678901)
+  # counts are written as integers and rates with 10 decimals
+  testthat::expect_true(grepl(",5000,", lines[2], fixed = TRUE))
+  testthat::expect_true(grepl("1.2345678901", lines[2], fixed = TRUE))
 
 })
 
@@ -330,403 +372,107 @@ test_that("removeRedundant", {
 
 })
 
-test_that("censorResults", {
+test_that("exportAndromedaSubfilesToCsv censors each table", {
 
-  # test targetCovariates
-  data <- data.frame(
-    covariateId = 1:5,
-    databaseId = '1',
-    settingId = 'madeup',
-    sumValue = c(4,1,11,14,150),
-    averageValue = c(4,1,11,14,150)/200
+  executionPath <- file.path(tempdir(), "censorJobs")
+  outputPath <- file.path(tempdir(), "censorResults")
+  withr::defer(unlink(c(executionPath, outputPath), recursive = TRUE, force = TRUE))
+  dir.create(file.path(executionPath, "job_1"), recursive = TRUE)
+
+  stats <- function(prefix, n) {
+    names <- c("MinValue", "MaxValue", "AverageValue", "StandardDeviation", "MedianValue", "P10Value", "P25Value", "P75Value", "P90Value")
+    if (prefix == "") names <- paste0(tolower(substring(names, 1, 1)), substring(names, 2))
+    out <- as.data.frame(lapply(names, function(x) rep(1.5, n)))
+    colnames(out) <- paste0(prefix, names)
+    out
+  }
+
+  andromeda <- Andromeda::andromeda()
+  andromeda$targetCovariates <- data.frame(
+    covariateId = 1:3, sumValue = c(4, 0, 15), averageValue = c(0.1, 0, 0.5)
   )
-
-  newdata <- censorResults(
-    data = data,
-    tableName = 'targetCovariates',
-    minCellCount = 0
+  andromeda$riskFactorCovariates <- data.frame(
+    covariateId = 1:3, caseSumValue = c(4, 0, 15), caseAverageValue = c(0.1, 0, 0.5),
+    nonCaseSumValue = c(15, 4, 0), nonCaseAverageValue = c(0.5, 0.1, 0)
   )
-
-  # check minCellCount 0 does nothing
-  testthat::expect_identical(data, newdata)
-
-  newdata <- censorResults(
-    data = data,
-    tableName = 'targetCovariates',
-    minCellCount = 10
+  andromeda$caseSeriesCovariates <- data.frame(
+    covariateId = 1:3, beforeSumValue = c(4, 0, 15), beforeAverageValue = c(0.1, 0, 0.5),
+    duringSumValue = c(15, 4, 0), duringAverageValue = c(0.5, 0.1, 0),
+    afterSumValue = c(0, 15, 4), afterAverageValue = c(0, 0.5, 0.1)
   )
-   censored <- data$sumValue < 10
-   testthat::expect_true(unique(newdata$sumValue[censored]) == -10)
-   testthat::expect_true(is.na(unique(newdata$averageValue[censored])))
-
-   notcensored <- data$sumValue >= 10
-   testthat::expect_identical(newdata$sumValue[notcensored], data$sumValue[notcensored])
-
-  # test riskFactorCovariates
-  data <- data.frame(
-    covariateId = 1:5,
-    databaseId = '1',
-    settingId = 'madeup',
-    caseSumValue = c(4,1,11,14,150),
-    caseAverageValue = c(4,1,11,14,150)/200,
-    nonCaseSumValue = c(1,0,100,90,50),
-    nonCaseAverageValue = c(1,0,100,90,50)/100
+  andromeda$targetCovariatesContinuous <- cbind(
+    data.frame(covariateId = 1:3, countValue = c(4, 0, 15)), stats("", 3)
   )
-
-  newdata <- censorResults(
-    data = data,
-    tableName = 'riskFactorCovariates',
-    minCellCount = 10
+  andromeda$riskFactorCovariatesContinuous <- cbind(
+    data.frame(covariateId = 1:3, caseCountValue = c(4, 0, 15), nonCaseCountValue = c(15, 4, 0)),
+    stats("case", 3), stats("nonCase", 3)
   )
-
-  censored <- data$caseSumValue < 10 & data$caseSumValue !=0
-  testthat::expect_true(unique(newdata$caseSumValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$caseAverageValue[censored])))
-  notcensored <- data$caseSumValue >= 10 | data$caseSumValue == 0
-  testthat::expect_identical(newdata$caseSumValue[notcensored], data$caseSumValue[notcensored])
-
-  censored <- data$nonCaseSumValue < 10 & data$nonCaseSumValue !=0
-  testthat::expect_true(unique(newdata$nonCaseSumValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$nonCaseAverageValue[censored])))
-  notcensored <- data$nonCaseSumValue >= 10 | data$nonCaseSumValue == 0
-  testthat::expect_identical(newdata$nonCaseSumValue[notcensored], data$nonCaseSumValue[notcensored])
-
-
-  # test caseSeriesCovariates
-  data <- data.frame(
-    covariateId = 1:5,
-    databaseId = '1',
-    settingId = 'madeup',
-    beforeSumValue = c(4,1,11,14,150),
-    beforeAverageValue = c(4,1,11,14,150)/200,
-    duringSumValue = c(1,0,100,90,50),
-    duringAverageValue = c(1,0,100,90,50)/200,
-    afterSumValue = c(1,0,200,9,50),
-    afterAverageValue = c(1,0,200,9,50)/200
+  andromeda$caseSeriesCovariatesContinuous <- cbind(
+    data.frame(covariateId = 1:3, beforeCountValue = c(4, 0, 15), duringCountValue = c(15, 4, 0), afterCountValue = c(0, 15, 4)),
+    stats("before", 3), stats("during", 3), stats("after", 3)
   )
-
-  newdata <- censorResults(
-    data = data,
-    tableName = 'caseSeriesCovariates',
-    minCellCount = 10
+  andromeda$timeToEvent <- data.frame(timeScale = "d", numEvents = c(4, 0, 15))
+  andromeda$dechallengeRechallenge <- data.frame(
+    numExposureEras = c(4, 15), numPersonsExposed = c(15, 15), numCases = c(15, 15),
+    dechallengeAttempt = c(4, 15), dechallengeFail = c(15, 4), dechallengeSuccess = c(15, 15),
+    rechallengeAttempt = c(15, 15), rechallengeFail = c(15, 15), rechallengeSuccess = c(15, 15),
+    pctDechallengeAttempt = 0.5, pctDechallengeFail = 0.5, pctDechallengeSuccess = 0.5,
+    pctRechallengeAttempt = 0.5, pctRechallengeFail = 0.5, pctRechallengeSuccess = 0.5
   )
+  Andromeda::saveAndromeda(andromeda, file.path(executionPath, "job_1", "result"))
+  Andromeda::close(andromeda)
 
-  censored <- data$beforeSumValue < 10 & data$beforeSumValue !=0
-  testthat::expect_true(unique(newdata$beforeSumValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$beforeAverageValue[censored])))
-  notcensored <- data$beforeSumValue >= 10 | data$beforeSumValue == 0
-  testthat::expect_identical(newdata$beforeSumValue[notcensored], data$beforeSumValue[notcensored])
-
-  censored <- data$duringSumValue < 10 & data$duringSumValue !=0
-  testthat::expect_true(unique(newdata$duringSumValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$duringAverageValue[censored])))
-  notcensored <- data$duringSumValue >= 10 | data$duringSumValue == 0
-  testthat::expect_identical(newdata$duringSumValue[notcensored], data$duringSumValue[notcensored])
-
-  censored <- data$afterSumValue < 10 & data$afterSumValue !=0
-  testthat::expect_true(unique(newdata$afterSumValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$afterAverageValue[censored])))
-  notcensored <- data$afterumValue >= 10 | data$afterSumValue == 0
-  testthat::expect_identical(newdata$afterSumValue[notcensored], data$afterSumValue[notcensored])
-
-
-  # CONTINIOUS COVARIATES
-
-
-  # Time to event
-  data <- data.frame(
-    databaseId = '1',
-    targetCohortDefinitionId = 1,
-    outcomeCohortDefinitionId = 3,
-    outcomeType = 'first',
-    targetOutcomeType = 'after last',
-    timeToEvent = c(1,2,3,4,5,10),
-    numEvents = c(10,8,12,100,0,5),
-    timeScale = 'per 1-day'
+  tables <- c(
+    "targetCovariates", "riskFactorCovariates", "caseSeriesCovariates",
+    "targetCovariatesContinuous", "riskFactorCovariatesContinuous",
+    "caseSeriesCovariatesContinuous", "timeToEvent", "dechallengeRechallenge"
   )
-
-  newdata <- censorResults(
-    data = data,
-    tableName = 'timeToEvent',
-    minCellCount = 10
+  exportAndromedaSubfilesToCsv(
+    executionPath = executionPath, outputFolder = outputPath,
+    csvFilePrefix = "", minCellCount = 10, tablesToExport = tables
   )
-  censored <- data$numEvents < 10 & data$numEvents !=0
-  testthat::expect_true(unique(newdata$numEvents[censored]) == -10)
-  notcensored <- data$numEvents  >= 10 | data$numEvents == 0
-  testthat::expect_identical(newdata$numEvents[notcensored], data$numEvents[notcensored])
+  read <- function(name) read.csv(file.path(outputPath, paste0(SqlRender::camelCaseToSnakeCase(name), ".csv")))
 
+  # sums below the minimum, including zero, are censored
+  x <- read("targetCovariates")
+  testthat::expect_equal(x$sum_value, c(-10, -10, 15))
+  testthat::expect_equal(is.na(x$average_value), c(TRUE, TRUE, FALSE))
 
+  # zero is kept
+  x <- read("riskFactorCovariates")
+  testthat::expect_equal(x$case_sum_value, c(-10, 0, 15))
+  testthat::expect_equal(is.na(x$case_average_value), c(TRUE, FALSE, FALSE))
+  testthat::expect_equal(x$non_case_sum_value, c(15, -10, 0))
+  testthat::expect_equal(is.na(x$non_case_average_value), c(FALSE, TRUE, FALSE))
 
-  # Dechallenge- rechall
-  data <- data.frame(
-    databaseId = '1',
-    dechallengeStopInterval = 30,
-    dechallengeEvaluationWindow = 30,
-    targetCohortDefinitionId = 1,
-    outcomeCohortDefinitionId = 3,
-    numExposureEras = c(100,10,3,5),
-    numPersonsExposed = c(50,10,3,5),
-    numCases = c(12,5,1,0),
-    dechallengeAttempt = c(12,5,1,0),
-    dechallengeFail = c(6,5,1,0),
-    dechallengeSuccess = c(6,0,0,0),
-    rechallengeAttempt = c(12,5,1,0),
-    rechallengeFail = c(7,2,1,0),
-    rechallengeSuccess = c(5,3,0,0),
-    pctDechallengeAttempt = 0.2,
-    pctDechallengeSuccess = 0.2,
-    pctDechallengeFail = 0.2,
-    pctRechallengeAttempt = 0.2,
-    pctRechallengeSuccess = 0.2,
-    pctRechallengeFail = 0.2
-  )
-  newdata <- censorResults(
-    data = data,
-    tableName = 'dechallengeRechallenge',
-    minCellCount = 5
-  )
+  x <- read("caseSeriesCovariates")
+  testthat::expect_equal(x$before_sum_value, c(-10, 0, 15))
+  testthat::expect_equal(is.na(x$during_average_value), c(FALSE, TRUE, FALSE))
+  testthat::expect_equal(x$after_sum_value, c(0, 15, -10))
 
-  censored <- data$numExposureEras < 5 & data$numExposureEras !=0
-  testthat::expect_true(unique(newdata$numExposureEras[censored]) == -5)
-  notcensored <- data$numExposureEras  >= 5 | data$numExposureEras == 0
-  testthat::expect_identical(newdata$numExposureEras[notcensored], data$numExposureEras[notcensored])
+  x <- read("targetCovariatesContinuous")
+  testthat::expect_equal(x$count_value, c(-10, -10, 15))
+  testthat::expect_equal(is.na(x$p_90_value), c(TRUE, TRUE, FALSE))
 
-  #numPersonsExposed
-  censored <- data$numExposureEras < 5 & data$numPersonsExposed !=0
-  testthat::expect_true(unique(newdata$numPersonsExposed[censored]) == -5)
-  notcensored <- data$numPersonsExposed  >= 5 | data$numPersonsExposed == 0
-  testthat::expect_identical(newdata$numPersonsExposed[notcensored], data$numPersonsExposed[notcensored])
+  x <- read("riskFactorCovariatesContinuous")
+  testthat::expect_equal(x$case_count_value, c(-10, 0, 15))
+  testthat::expect_equal(is.na(x$case_median_value), c(TRUE, FALSE, FALSE))
+  testthat::expect_equal(is.na(x$non_case_median_value), c(FALSE, TRUE, FALSE))
 
-  # numCases
-  censored <- data$numCases < 5 & data$numCases !=0
-  testthat::expect_true(unique(newdata$numCases[censored]) == -5)
-  notcensored <- data$numCases  >= 5 | data$numCases == 0
-  testthat::expect_identical(newdata$numCases[notcensored], data$numCases[notcensored])
+  x <- read("caseSeriesCovariatesContinuous")
+  testthat::expect_equal(x$during_count_value, c(15, -10, 0))
+  testthat::expect_equal(is.na(x$after_average_value), c(FALSE, FALSE, TRUE))
 
-  #dechallengeAttempt - links to pctDechallengeAttempt
-  censored <- data$dechallengeAttempt < 5 & data$dechallengeAttempt !=0
-  testthat::expect_true(unique(newdata$dechallengeAttempt[censored]) == -5)
-  testthat::expect_true(is.na(unique(newdata$pctDechallengeAttempt[censored])))
-  notcensored <- data$dechallengeAttempt  >= 5 | data$dechallengeAttempt == 0
-  testthat::expect_identical(newdata$dechallengeAttempt[notcensored], data$dechallengeAttempt[notcensored])
+  x <- read("timeToEvent")
+  testthat::expect_equal(x$num_events, c(-10, 0, 15))
 
-  #dechallengeFail - links to dechallengeSuccess, pctDechallengeFail, pctDechallengeSuccess
-  censored <- data$dechallengeFail < 5 & data$dechallengeFail !=0
-  testthat::expect_true(unique(newdata$dechallengeFail[censored]) == -5)
-  testthat::expect_true(unique(newdata$dechallengeSuccess[censored]) == -5)
-  testthat::expect_true(is.na(unique(newdata$pctDechallengeFail[censored])))
-  testthat::expect_true(is.na(unique(newdata$pctDechallengeSuccess[censored])))
-  notcensored <- data$dechallengeFail  >= 5 | data$dechallengeFail == 0
-  testthat::expect_identical(newdata$dechallengeFail[notcensored], data$dechallengeFail[notcensored])
-
-  #rechallengeAttempt - links to pctRechallengeAttempt
-  censored <- data$rechallengeAttempt < 5 & data$rechallengeAttempt !=0
-  testthat::expect_true(unique(newdata$rechallengeAttempt[censored]) == -5)
-  testthat::expect_true(is.na(unique(newdata$pctRechallengeAttempt[censored])))
-  notcensored <- data$rechallengeAttempt  >= 5 | data$rechallengeAttempt == 0
-  testthat::expect_identical(newdata$rechallengeAttempt[notcensored], data$rechallengeAttempt[notcensored])
-
-  #rechallengeFail - links to rechallengeSuccess, pctRechallengeFail, pctRechallengeSuccess
-  censored <- data$rechallengeFail < 5 & data$rechallengeFail !=0
-  testthat::expect_true(unique(newdata$rechallengeFail[censored]) == -5)
-  testthat::expect_true(unique(newdata$rechallengeSuccess[censored]) == -5)
-  testthat::expect_true(is.na(unique(newdata$pctRechallengeFail[censored])))
-  testthat::expect_true(is.na(unique(newdata$pctRechallengeSuccess[censored])))
-  notcensored <- data$rechallengeFail  >= 5 | data$rechallengeFail == 0
-  testthat::expect_identical(newdata$rechallengeFail[notcensored], data$rechallengeFail[notcensored])
-
-
-
-  # CONTINUOUS COVS
-  #caseSeriesCovariatesContinuous
-  data <- data.frame(
-    covariateId = 1:5,
-    databaseId = '1',
-    settingId = 'madeup',
-    beforeCountValue = c(4,1,11,14,150),
-    beforeAverageValue = c(4,1,11,14,150)/200,
-    beforeMinValue = rep(1,5),
-    beforeMaxValue = rep(1,5),
-    beforeStandardDeviation = rep(1,5),
-    beforeMedianValue = rep(1,5),
-    beforeP10Value = rep(1,5),
-    beforeP25Value = rep(1,5),
-    beforeP75Value = rep(1,5),
-    beforeP90Value =rep(1,5),
-
-    duringCountValue = c(1,0,100,90,50),
-    duringAverageValue = c(1,0,100,90,50)/200,
-    duringMinValue = rep(1,5),
-    duringMaxValue = rep(1,5),
-    duringStandardDeviation = rep(1,5),
-    duringMedianValue = rep(1,5),
-    duringP10Value = rep(1,5),
-    duringP25Value = rep(1,5),
-    duringP75Value = rep(1,5),
-    duringP90Value =rep(1,5),
-
-    afterCountValue = c(1,0,200,9,50),
-    afterAverageValue = c(1,0,200,9,50)/200,
-    afterMinValue = rep(1,5),
-    afterMaxValue = rep(1,5),
-    afterStandardDeviation = rep(1,5),
-    afterMedianValue = rep(1,5),
-    afterP10Value = rep(1,5),
-    afterP25Value = rep(1,5),
-    afterP75Value = rep(1,5),
-    afterP90Value =rep(1,5)
-  )
-
-  newdata <- censorResults(
-    data = data,
-    tableName = 'caseSeriesCovariatesContinuous',
-    minCellCount = 10
-  )
-
-  censored <- data$beforeCountValue < 10 & data$beforeCountValue !=0
-  testthat::expect_true(unique(newdata$beforeCountValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$beforeAverageValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$beforeMinValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$beforeMaxValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$beforeMedianValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$beforeP10Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$beforeP25Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$beforeP75Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$beforeP90Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$beforeStandardDeviation[censored])))
-  notcensored <- data$beforeCountValue >= 10 | data$beforeCountValue == 0
-  testthat::expect_identical(newdata$beforeCountValue[notcensored], data$beforeCountValue[notcensored])
-
-  censored <- data$duringCountValue < 10 & data$duringCountValue !=0
-  testthat::expect_true(unique(newdata$duringCountValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$duringAverageValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$duringMinValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$duringMaxValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$duringMedianValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$duringP10Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$duringP25Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$duringP75Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$duringP90Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$duringStandardDeviation[censored])))
-  notcensored <- data$duringCountValue >= 10 | data$duringCountValue == 0
-  testthat::expect_identical(newdata$duringCountValue[notcensored], data$duringCountValue[notcensored])
-
-  censored <- data$afterCountValue < 10 & data$afterCountValue !=0
-  testthat::expect_true(unique(newdata$afterCountValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$afterAverageValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$afterMinValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$afterMaxValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$afterMedianValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$afterP10Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$afterP25Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$afterP75Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$afterP90Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$afterStandardDeviation[censored])))
-  notcensored <- data$afterCountValue >= 10 | data$afterCountValue == 0
-  testthat::expect_identical(newdata$afterCountValue[notcensored], data$afterCountValue[notcensored])
-
-
-  # Risk Factor continuous
-  data <- data.frame(
-    covariateId = 1:5,
-    databaseId = '1',
-    settingId = 'madeup',
-
-    caseCountValue = c(4,1,11,14,150),
-    caseAverageValue = c(4,1,11,14,150)/200,
-    caseMinValue = rep(1,5),
-    caseMaxValue = rep(1,5),
-    caseStandardDeviation = rep(1,5),
-    caseMedianValue = rep(1,5),
-    caseP10Value = rep(1,5),
-    caseP25Value = rep(1,5),
-    caseP75Value = rep(1,5),
-    caseP90Value =rep(1,5),
-
-    nonCaseCountValue = c(1,0,100,90,50),
-    nonCaseAverageValue = c(1,0,100,90,50)/200,
-    nonCaseMinValue = rep(1,5),
-    nonCaseMaxValue = rep(1,5),
-    nonCaseStandardDeviation = rep(1,5),
-    nonCaseMedianValue = rep(1,5),
-    nonCaseP10Value = rep(1,5),
-    nonCaseP25Value = rep(1,5),
-    nonCaseP75Value = rep(1,5),
-    nonCaseP90Value =rep(1,5)
-  )
-
-  newdata <- censorResults(
-    data = data,
-    tableName = 'riskFactorCovariatesContinuous',
-    minCellCount = 10
-  )
-
-  censored <- data$caseCountValue < 10 & data$caseCountValue !=0
-  testthat::expect_true(unique(newdata$caseCountValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$caseAverageValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$caseMinValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$caseMaxValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$caseMedianValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$caseP10Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$caseP25Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$caseP75Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$caseP90Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$caseStandardDeviation[censored])))
-  notcensored <- data$caseCountValue >= 10 | data$caseCountValue == 0
-  testthat::expect_identical(newdata$caseCountValue[notcensored], data$caseCountValue[notcensored])
-
-  censored <- data$nonCaseCountValue < 10 & data$nonCaseCountValue !=0
-  testthat::expect_true(unique(newdata$nonCaseCountValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$nonCaseAverageValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$nonCaseMinValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$nonCaseMaxValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$nonCaseMedianValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$nonCaseP10Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$nonCaseP25Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$nonCaseP75Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$nonCaseP90Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$nonCaseStandardDeviation[censored])))
-  notcensored <- data$nonCaseCountValue >= 10 | data$nonCaseCountValue == 0
-  testthat::expect_identical(newdata$nonCaseCountValue[notcensored], data$nonCaseCountValue[notcensored])
-
-
-  # target continuous
-  data <- data.frame(
-    covariateId = 1:5,
-    databaseId = '1',
-    settingId = 'madeup',
-    countValue = c(4,1,11,14,150),
-    averageValue = c(4,1,11,14,150)/200,
-    minValue = rep(1,5),
-    maxValue = rep(1,5),
-    standardDeviation = rep(1,5),
-    medianValue = rep(1,5),
-    p10Value = rep(1,5),
-    p25Value = rep(1,5),
-    p75Value = rep(1,5),
-    p90Value =rep(1,5)
-  )
-
-  newdata <- censorResults(
-    data = data,
-    tableName = 'targetCovariatesContinuous',
-    minCellCount = 10
-  )
-
-  censored <- data$countValue < 10 & data$countValue !=0
-  testthat::expect_true(unique(newdata$countValue[censored]) == -10)
-  testthat::expect_true(is.na(unique(newdata$averageValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$minValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$maxValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$medianValue[censored])))
-  testthat::expect_true(is.na(unique(newdata$p10Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$p25Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$p75Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$p90Value[censored])))
-  testthat::expect_true(is.na(unique(newdata$standardDeviation[censored])))
-  notcensored <- data$countValue >= 10 | data$countValue == 0
-  testthat::expect_identical(newdata$countValue[notcensored], data$countValue[notcensored])
-
+  x <- read("dechallengeRechallenge")
+  testthat::expect_equal(x$num_exposure_eras, c(-10, 15))
+  testthat::expect_equal(x$dechallenge_attempt, c(-10, 15))
+  testthat::expect_equal(is.na(x$pct_dechallenge_attempt), c(TRUE, FALSE))
+  # fail and success are censored together
+  testthat::expect_equal(x$dechallenge_success, c(15, -10))
+  testthat::expect_equal(is.na(x$pct_dechallenge_success), c(FALSE, TRUE))
 })
 
 

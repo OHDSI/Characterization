@@ -57,45 +57,239 @@ confirmExport <- function(outputDirectory){
   utils::write.table(x = '', file = file.path(outputDirectory,'export-complete.txt'))
 }
 
-# Andromeda::batchApply sends the full query and the DuckDB driver materializes
-# the whole result before fetching, which exhausts memory on very large tables.
-# This pages through the stored table in rowid ranges so only one batch is ever
-# read into R.
-batchApplyByRowId <- function(
-    tbl,
-    fun,
-    batchSize = 100000
-){
-  connection <- dbplyr::remote_con(tbl)
-  tableName <- dbplyr::remote_name(tbl)
-  if (is.null(tableName)) {
-    stop("batchApplyByRowId requires a table stored in Andromeda")
-  }
-  quotedName <- DBI::dbQuoteIdentifier(connection, as.character(tableName))
+# How each table is censored in the csv export. A rule censors its count
+# columns to -minCellCount when they are below minCellCount and blanks the
+# columns calculated from them.
+#   columns: count columns. A row is censored when any of them meets the test
+#   test:    "lt"         value < minCellCount
+#            "ltNotZero"  value < minCellCount and value != 0
+#            "ltPositive" value < minCellCount and value > 0
+#   blank:   columns set to NA for censored rows
+censorRule <- function(columns, test, blank = character()) {
+  list(columns = columns, test = test, blank = blank)
+}
 
-  range <- DBI::dbGetQuery(
-    connection,
-    paste0("SELECT MIN(rowid) AS min_id, MAX(rowid) AS max_id FROM ", quotedName)
+continuousStatColumns <- function(prefix = "") {
+  stats <- c(
+    "MinValue", "MaxValue", "AverageValue", "StandardDeviation", "MedianValue",
+    "P10Value", "P25Value", "P75Value", "P90Value"
   )
-  if (is.na(range$min_id)) {
-    return(invisible(list()))
+  if (prefix == "") {
+    stats <- paste0(tolower(substring(stats, 1, 1)), substring(stats, 2))
+  }
+  paste0(prefix, stats)
+}
+
+csvCensorRules <- list(
+  targetCovariates = list(
+    censorRule("sumValue", "lt", "averageValue")
+  ),
+  targetCovariatesContinuous = list(
+    censorRule("countValue", "lt", continuousStatColumns())
+  ),
+  riskFactorCovariates = list(
+    censorRule("caseSumValue", "ltPositive", "caseAverageValue"),
+    censorRule("nonCaseSumValue", "ltPositive", "nonCaseAverageValue")
+  ),
+  riskFactorCovariatesContinuous = list(
+    censorRule("caseCountValue", "ltPositive", continuousStatColumns("case")),
+    censorRule("nonCaseCountValue", "ltPositive", continuousStatColumns("nonCase"))
+  ),
+  caseSeriesCovariates = list(
+    censorRule("beforeSumValue", "ltNotZero", "beforeAverageValue"),
+    censorRule("duringSumValue", "ltNotZero", "duringAverageValue"),
+    censorRule("afterSumValue", "ltNotZero", "afterAverageValue")
+  ),
+  caseSeriesCovariatesContinuous = list(
+    censorRule("beforeCountValue", "ltPositive", continuousStatColumns("before")),
+    censorRule("duringCountValue", "ltPositive", continuousStatColumns("during")),
+    censorRule("afterCountValue", "ltPositive", continuousStatColumns("after"))
+  ),
+  timeToEvent = list(
+    censorRule("numEvents", "ltNotZero")
+  ),
+  dechallengeRechallenge = list(
+    censorRule("numExposureEras", "ltNotZero"),
+    censorRule("numPersonsExposed", "ltNotZero"),
+    censorRule("numCases", "ltNotZero"),
+    censorRule("dechallengeAttempt", "ltNotZero", "pctDechallengeAttempt"),
+    censorRule(
+      c("dechallengeFail", "dechallengeSuccess"), "ltNotZero",
+      c("pctDechallengeFail", "pctDechallengeSuccess")
+    ),
+    censorRule("rechallengeAttempt", "ltNotZero", "pctRechallengeAttempt"),
+    censorRule(
+      c("rechallengeFail", "rechallengeSuccess"), "ltNotZero",
+      c("pctRechallengeFail", "pctRechallengeSuccess")
+    )
+  ),
+  incidenceSummary = list(
+    censorRule("personsAtRiskPe", "ltNotZero"),
+    censorRule("personsAtRisk", "ltNotZero"),
+    censorRule("personOutcomesPe", "ltNotZero"),
+    censorRule("personOutcomes", "ltNotZero"),
+    censorRule("outcomesPe", "ltNotZero"),
+    censorRule("outcomes", "ltNotZero")
+  )
+)
+
+# incidence rates are blanked when the censored count they come from is negative
+csvBlankWhenCensoredNegative <- list(
+  incidenceSummary = c(
+    incidenceRateP100py = "outcomes",
+    incidenceProportionP100p = "personOutcomes"
+  )
+)
+
+# columns written with a fixed 10 decimals
+csvFixedDecimalColumns <- list(
+  incidenceSummary = c("incidenceRateP100py", "incidenceProportionP100p")
+)
+
+# builds the SQL expression that exports one column. The output mirrors the R
+# export: counts as integers, rates with a fixed 10 decimals, censoring applied
+# before the rates that depend on it are blanked.
+csvColumnExpression <- function(tableName, columnName, columnType, minCellCount) {
+  quote <- function(column) paste0('"', column, '"')
+  quoted <- quote(columnName)
+  minValue <- format(minCellCount, scientific = FALSE, trim = TRUE)
+  rules <- csvCensorRules[[tableName]]
+
+  testSql <- function(column, test) {
+    q <- quote(column)
+    switch(
+      test,
+      lt = sprintf("%s < %s", q, minValue),
+      ltNotZero = sprintf("%s < %s AND %s <> 0", q, minValue, q),
+      ltPositive = sprintf("%s < %s AND %s > 0", q, minValue, q)
+    )
   }
 
-  output <- list()
-  start <- as.numeric(range$min_id)
-  lastId <- as.numeric(range$max_id)
-  while (start <= lastId) {
-    batch <- DBI::dbGetQuery(
-      connection,
-      sprintf(
-        "SELECT * FROM %s WHERE rowid >= %.0f AND rowid < %.0f",
-        quotedName, start, start + batchSize
-      )
+  # true when the rule censors the row; a NULL count is never censored
+  ruleCondition <- function(rule) {
+    paste0(
+      "(",
+      paste0("(", vapply(rule$columns, testSql, character(1), test = rule$test), ")", collapse = " OR "),
+      ")"
     )
-    output[[length(output) + 1]] <- fun(batch)
-    start <- start + batchSize
   }
-  invisible(output)
+
+  # the count column after censoring
+  censoredCountSql <- function(column) {
+    for (rule in rules) {
+      if (column %in% rule$columns) {
+        return(sprintf(
+          "CASE WHEN %s THEN -%s ELSE %s END",
+          ruleCondition(rule), minValue, quote(column)
+        ))
+      }
+    }
+    quote(column)
+  }
+
+  isCensoredCount <- any(vapply(rules, function(rule) columnName %in% rule$columns, logical(1)))
+  if (isCensoredCount) {
+    return(sprintf("CAST(%s AS BIGINT)", censoredCountSql(columnName)))
+  }
+
+  if (columnType %in% c("DOUBLE", "FLOAT")) {
+    if (columnName %in% csvFixedDecimalColumns[[tableName]]) {
+      value <- sprintf("printf('%%.10f', %s)", quoted)
+    } else {
+      # whole numbers are written without a decimal part, as format() does in R
+      value <- sprintf(
+        "CASE WHEN %s = floor(%s) AND abs(%s) < 1e15 THEN CAST(CAST(%s AS BIGINT) AS VARCHAR) ELSE CAST(%s AS VARCHAR) END",
+        quoted, quoted, quoted, quoted, quoted
+      )
+    }
+  } else {
+    value <- quoted
+  }
+
+  blankConditions <- character()
+  for (rule in rules) {
+    if (columnName %in% rule$blank) {
+      blankConditions <- c(blankConditions, ruleCondition(rule))
+    }
+  }
+  sourceColumn <- csvBlankWhenCensoredNegative[[tableName]][columnName]
+  if (!is.null(sourceColumn) && !is.na(sourceColumn)) {
+    blankConditions <- c(blankConditions, sprintf("%s < 0", censoredCountSql(sourceColumn)))
+  }
+  if (length(blankConditions) > 0) {
+    value <- sprintf(
+      "CASE WHEN %s THEN NULL ELSE %s END",
+      paste(blankConditions, collapse = " OR "), value
+    )
+  }
+  return(value)
+}
+
+appendFileContents <- function(from, to, chunkBytes = 64 * 1024^2) {
+  input <- file(from, "rb")
+  output <- file(to, "ab")
+  on.exit({
+    close(input)
+    close(output)
+  })
+  repeat {
+    bytes <- readBin(input, what = "raw", n = chunkBytes)
+    if (length(bytes) == 0) {
+      break
+    }
+    writeBin(bytes, output)
+  }
+  invisible(TRUE)
+}
+
+# Exports an Andromeda table to csv using a single DuckDB COPY, so rows are
+# streamed from DuckDB to disk and never loaded into R. If the csv already
+# exists (results from an earlier job folder), the rows are appended without a
+# second header.
+exportTableToCsvWithSql <- function(
+    andromeda,
+    tableName,
+    csvFile,
+    minCellCount = 0
+){
+  columns <- DBI::dbGetQuery(
+    andromeda,
+    sprintf("DESCRIBE %s", DBI::dbQuoteIdentifier(andromeda, tableName))
+  )
+  selectColumns <- vapply(
+    seq_len(nrow(columns)),
+    function(i) {
+      sprintf(
+        "%s AS %s",
+        csvColumnExpression(
+          tableName = tableName,
+          columnName = columns$column_name[i],
+          columnType = columns$column_type[i],
+          minCellCount = minCellCount
+        ),
+        SqlRender::camelCaseToSnakeCase(columns$column_name[i])
+      )
+    },
+    character(1)
+  )
+
+  appendToExisting <- file.exists(csvFile)
+  targetFile <- if (appendToExisting) paste0(csvFile, ".part") else csvFile
+  on.exit(if (appendToExisting) unlink(targetFile), add = TRUE)
+
+  sql <- sprintf(
+    "COPY (SELECT %s FROM %s) TO '%s' (FORMAT CSV, HEADER %s)",
+    paste(selectColumns, collapse = ", "),
+    DBI::dbQuoteIdentifier(andromeda, tableName),
+    gsub("'", "''", normalizePath(targetFile, winslash = "/", mustWork = FALSE)),
+    if (appendToExisting) "false" else "true"
+  )
+  rowsWritten <- DBI::dbExecute(andromeda, sql)
+
+  if (appendToExisting) {
+    appendFileContents(from = targetFile, to = csvFile)
+  }
+  return(invisible(rowsWritten))
 }
 
 # this function exports Andromeda tables to csv results
@@ -103,7 +297,6 @@ exportAndromedaSubfilesToCsv <- function(
     executionPath,
     outputFolder,
     csvFilePrefix = 'c_',
-    batchSize = 100000,
     minCellCount = 0,
     tablesToExport = c("analysisRef", "covariateRef",
                        "targetCovariatesContinuous", "targetCovariates",
@@ -168,71 +361,19 @@ exportAndromedaSubfilesToCsv <- function(
             csvTrackerFile = csvTrackerFile
           )
 
-          # get row count
           message(paste0('Exporting table ', table, ' from ', folderName))
-          rowCount <- andromeda[[table]] %>% dplyr::count() %>% dplyr::pull()
-          message(paste0(
-            'Table ', table, ' has ',
-            format(rowCount, big.mark = ',', scientific = FALSE, trim = TRUE), ' rows'
-          ))
           tableStart <- Sys.time()
-
-          if(rowCount > 0){
-            batchCounter <- 0
-            rowsWritten <- 0
-            totalBatches <- ceiling(rowCount / batchSize)
-            batchApplyByRowId(
-              tbl = andromeda[[table]],
-              fun = function(data) {
-
-                # 1) PROCESSING
-                # censor results
-                data <- censorResults(
-                  data = data,
-                  tableName = table,
-                  minCellCount = minCellCount
-                  )
-
-                # convert the column names to snakecase
-                colnames(data) <- SqlRender::camelCaseToSnakeCase(colnames(data))
-
-                # 2) Check file exists
-                readr::write_csv(
-                  x = formatDouble(data),
-                  file = file.path(outputFolder, paste0(csvFilePrefix, tableToExport,".csv")),
-                  append = file.exists(file.path(outputFolder, paste0(csvFilePrefix, tableToExport,".csv")))
-                )
-
-                # log the first batch and then every 50th to keep the log readable
-                batchCounter <<- batchCounter + 1
-                rowsWritten <<- rowsWritten + nrow(data)
-                if (batchCounter == 1 || batchCounter %% 50 == 0 || batchCounter == totalBatches) {
-                  message(paste0(
-                    'Table ', table, ': wrote batch ', batchCounter, ' of ~', totalBatches, ' (',
-                    format(rowsWritten, big.mark = ',', scientific = FALSE, trim = TRUE), ' rows, ',
-                    round(as.numeric(difftime(Sys.time(), tableStart, units = 'mins')), 1), ' min)'
-                  ))
-                }
-
-                return(TRUE)
-              },
-              batchSize = batchSize
-            )
-            message(paste0('Finished exporting table ', table))
-          } else{
-            data <- as.data.frame(andromeda[[table]])
-            if(!is.null(colnames(data))){
-              # convert the column names to snakecase
-              colnames(data) <- SqlRender::camelCaseToSnakeCase(colnames(data))
-
-              readr::write_csv(
-                x = data,
-                file = file.path(outputFolder, paste0(csvFilePrefix, tableToExport,".csv")),
-                append = file.exists(file.path(outputFolder, paste0(csvFilePrefix, tableToExport,".csv")))
-              )
-            }
-          }
-
+          rowsWritten <- exportTableToCsvWithSql(
+            andromeda = andromeda,
+            tableName = table,
+            csvFile = file.path(outputFolder, paste0(csvFilePrefix, tableToExport, ".csv")),
+            minCellCount = minCellCount
+          )
+          message(paste0(
+            'Finished exporting table ', table, ': ',
+            format(rowsWritten, big.mark = ',', scientific = FALSE, trim = TRUE), ' rows in ',
+            round(as.numeric(difftime(Sys.time(), tableStart, units = 'mins')), 1), ' min'
+          ))
         }
         }
       }, finally = {
@@ -344,249 +485,6 @@ removeRedundant <- function(
   # return the filtered object
   return(andromeda[[tableName]])
 }
-
-censorResults <- function(
-    data,
-    tableName,
-    minCellCount = 0
-){
-
-  newData <- data
-
-  # return empty data.frame if it is empty
-  if(nrow(newData) == 0){
-    return(newData)
-  }
-
-  if(tableName == 'targetCovariates'){
-    # censor minCellCount columns sum_value
-    removeInd <- newData$sumValue < minCellCount
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing sumValue counts less than ", minCellCount))
-      if (sum(removeInd) > 0) {
-        newData$sumValue[removeInd] <- -1 * minCellCount
-        # adding other calculated columns
-        newData$averageValue[removeInd] <- NA
-      }
-    }
-  } else if(tableName == 'targetCovariatesContinuous'){
-    removeInd <- newData$countValue < minCellCount
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing countValue counts less than ", minCellCount))
-      if (sum(removeInd) > 0) {
-        newData$countValue[removeInd] <- -1 * minCellCount
-        # adding columns calculated from count
-        newData$minValue[removeInd] <- NA
-        newData$maxValue[removeInd] <- NA
-        newData$averageValue[removeInd] <- NA
-        newData$standardDeviation[removeInd] <- NA
-        newData$medianValue[removeInd] <- NA
-        newData$p10Value[removeInd] <- NA
-        newData$p25Value[removeInd] <- NA
-        newData$p75Value[removeInd] <- NA
-        newData$p90Value[removeInd] <- NA
-      }
-    }
-  } else if(tableName == 'riskFactorCovariates'){
-    # censor minCellCount columns sum_value
-    removeInd <- newData$caseSumValue < minCellCount & newData$caseSumValue > 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing caseSumValue counts less than ", minCellCount))
-      if (sum(removeInd) > 0) {
-        newData$caseSumValue[removeInd] <- -1 * minCellCount
-        # adding other calculated columns
-        newData$caseAverageValue[removeInd] <- NA
-      }
-    }
-    removeInd <- newData$nonCaseSumValue < minCellCount & newData$nonCaseSumValue > 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing nonCaseSumValue counts less than ", minCellCount))
-      if (sum(removeInd) > 0) {
-        newData$nonCaseSumValue[removeInd] <- -1 * minCellCount
-        # adding other calculated columns
-        newData$nonCaseAverageValue[removeInd] <- NA
-      }
-    }
-  } else if(tableName == 'riskFactorCovariatesContinuous'){
-    removeInd <- newData$caseCountValue < minCellCount & newData$caseCountValue > 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing caseCountValue counts less than ", minCellCount))
-      if (sum(removeInd) > 0) {
-        newData$caseCountValue[removeInd] <- -1 * minCellCount
-        # adding columns calculated from count
-        newData$caseMinValue[removeInd] <- NA
-        newData$caseMaxValue[removeInd] <- NA
-        newData$caseAverageValue[removeInd] <- NA
-        newData$caseStandardDeviation[removeInd] <- NA
-        newData$caseMedianValue[removeInd] <- NA
-        newData$caseP10Value[removeInd] <- NA
-        newData$caseP25Value[removeInd] <- NA
-        newData$caseP75Value[removeInd] <- NA
-        newData$caseP90Value[removeInd] <- NA
-      }
-    }
-    removeInd <- newData$nonCaseCountValue < minCellCount & newData$nonCaseCountValue > 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing nonCaseCountValue counts less than ", minCellCount))
-        newData$nonCaseCountValue[removeInd] <- -1 * minCellCount
-        # adding columns calculated from count
-        newData$nonCaseMinValue[removeInd] <- NA
-        newData$nonCaseMaxValue[removeInd] <- NA
-        newData$nonCaseAverageValue[removeInd] <- NA
-        newData$nonCaseStandardDeviation[removeInd] <- NA
-        newData$nonCaseMedianValue[removeInd] <- NA
-        newData$nonCaseP10Value[removeInd] <- NA
-        newData$nonCaseP25Value[removeInd] <- NA
-        newData$nonCaseP75Value[removeInd] <- NA
-        newData$nonCaseP90Value[removeInd] <- NA
-    }
-  } else if(tableName == 'timeToEvent'){
-    # TIME TO EVENT
-    removeInd <- newData$numEvents < minCellCount & newData$numEvents != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing numEvents less than ", minCellCount))
-      newData$numEvents[removeInd] <- -minCellCount
-    }
-  } else if(tableName == 'incidenceSummary'){
-    newData <- enforceMinCellValue(newData, "personsAtRiskPe", minCellCount, silent = TRUE)
-    newData <- enforceMinCellValue(newData, "personsAtRisk", minCellCount, silent = TRUE)
-    newData <- enforceMinCellValue(newData, "personOutcomesPe", minCellCount, silent = TRUE)
-    newData <- enforceMinCellValue(newData, "personOutcomes", minCellCount, silent = TRUE)
-    newData <- enforceMinCellValue(newData, "outcomesPe", minCellCount, silent = TRUE)
-    newData <- enforceMinCellValue(newData, "outcomes", minCellCount, silent = TRUE)
-    newData$incidenceRateP100py[newData$outcomes < 0] <- NA
-    newData$incidenceProportionP100p[newData$personOutcomes < 0] <- NA
-  } else if(tableName == 'dechallengeRechallenge'){
-    # DECHALLENDGE RECHALLENGE
-    removeInd <- newData$numExposureEras < minCellCount & newData$numExposureEras != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Censoring numExposureEras counts less than ", minCellCount))
-      newData$numExposureEras[removeInd] <- -minCellCount
-    }
-
-    removeInd <- newData$numPersonsExposed < minCellCount & newData$numPersonsExposed != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Censoring numPersonsExposed counts less than ", minCellCount))
-      newData$numPersonsExposed [removeInd] <- -minCellCount
-    }
-
-    removeInd <- newData$numCases < minCellCount & newData$numCases != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Censoring numCases counts less than ", minCellCount))
-      newData$numCases[removeInd] <- -minCellCount
-    }
-
-    removeInd <- newData$dechallengeAttempt < minCellCount & newData$dechallengeAttempt != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Censoring/removing dechallengeAttempt counts less than ", minCellCount))
-      newData$dechallengeAttempt[removeInd] <- -minCellCount
-      newData$pctDechallengeAttempt[removeInd] <- NA
-    }
-
-    removeInd <- (newData$dechallengeFail < minCellCount & newData$dechallengeFail !=0) | (newData$dechallengeSuccess < minCellCount & newData$dechallengeSuccess != 0)
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Censoring/removing DECHALLENGE FAIL or SUCCESS counts less than ", minCellCount))
-      newData$dechallengeFail[removeInd] <- -minCellCount
-      newData$dechallengeSuccess[removeInd] <- -minCellCount
-      newData$pctDechallengeFail[removeInd] <- NA
-      newData$pctDechallengeSuccess[removeInd] <- NA
-    }
-
-    removeInd <- newData$rechallengeAttempt < minCellCount & newData$rechallengeAttempt != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Censoring/removing rechallenge_attempt counts less than ", minCellCount))
-      newData$rechallengeAttempt[removeInd] <- -minCellCount
-      newData$pctRechallengeAttempt[removeInd] <- NA
-    }
-
-    removeInd <- (newData$rechallengeFail < minCellCount & newData$rechallengeFail != 0) | (newData$rechallengeSuccess < minCellCount & newData$rechallengeSuccess != 0)
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Censoring/removing rechallenge_fail or rechallenge_success counts less than ", minCellCount))
-      newData$rechallengeFail[removeInd] <- -minCellCount
-      newData$rechallengeSuccess[removeInd] <- -minCellCount
-      newData$pctRechallengeFail[removeInd] <- NA
-      newData$pctRechallengeSuccess[removeInd] <- NA
-    }
-  } else if(tableName == 'caseSeriesCovariates'){
-    removeInd <- newData$beforeSumValue < minCellCount & newData$beforeSumValue != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing beforeSumValue counts less than ", minCellCount))
-      newData$beforeSumValue[removeInd] <- -1 * minCellCount
-        # adding other calculated columns
-      newData$beforeAverageValue[removeInd] <- NA
-    }
-
-    removeInd <- newData$duringSumValue < minCellCount & newData$duringSumValue != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing duringSumValue counts less than ", minCellCount))
-      newData$duringSumValue[removeInd] <- -1 * minCellCount
-      # adding other calculated columns
-      newData$duringAverageValue[removeInd] <- NA
-    }
-
-    removeInd <- newData$afterSumValue < minCellCount & newData$afterSumValue != 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing afterSumValue counts less than ", minCellCount))
-      newData$afterSumValue[removeInd] <- -1 * minCellCount
-      # adding other calculated columns
-      newData$afterAverageValue[removeInd] <- NA
-    }
-  } else if(tableName == "caseSeriesCovariatesContinuous"){
-    # TODO add cencoring for case series
-    removeInd <- newData$beforeCountValue < minCellCount & newData$beforeCountValue > 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing beforeCountValue counts less than ", minCellCount))
-      newData$beforeCountValue[removeInd] <- -1 * minCellCount
-      # adding columns calculated from count
-      newData$beforeMinValue[removeInd] <- NA
-      newData$beforeMaxValue[removeInd] <- NA
-      newData$beforeAverageValue[removeInd] <- NA
-      newData$beforeStandardDeviation[removeInd] <- NA
-      newData$beforeMedianValue[removeInd] <- NA
-      newData$beforeP10Value[removeInd] <- NA
-      newData$beforeP25Value[removeInd] <- NA
-      newData$beforeP75Value[removeInd] <- NA
-      newData$beforeP90Value[removeInd] <- NA
-    }
-
-    removeInd <- newData$duringCountValue < minCellCount & newData$duringCountValue > 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing duringCountValue counts less than ", minCellCount))
-      newData$duringCountValue[removeInd] <- -1 * minCellCount
-      # adding columns calculated from count
-      newData$duringMinValue[removeInd] <- NA
-      newData$duringMaxValue[removeInd] <- NA
-      newData$duringAverageValue[removeInd] <- NA
-      newData$duringStandardDeviation[removeInd] <- NA
-      newData$duringMedianValue[removeInd] <- NA
-      newData$duringP10Value[removeInd] <- NA
-      newData$duringP25Value[removeInd] <- NA
-      newData$duringP75Value[removeInd] <- NA
-      newData$duringP90Value[removeInd] <- NA
-    }
-
-
-    removeInd <- newData$afterCountValue < minCellCount & newData$afterCountValue > 0
-    if (sum(removeInd) > 0) {
-      ParallelLogger::logInfo(paste0("Removing afterCountValue counts less than ", minCellCount))
-      newData$afterCountValue[removeInd] <- -1 * minCellCount
-      # adding columns calculated from count
-      newData$afterMinValue[removeInd] <- NA
-      newData$afterMaxValue[removeInd] <- NA
-      newData$afterAverageValue[removeInd] <- NA
-      newData$afterStandardDeviation[removeInd] <- NA
-      newData$afterMedianValue[removeInd] <- NA
-      newData$afterP10Value[removeInd] <- NA
-      newData$afterP25Value[removeInd] <- NA
-      newData$afterP75Value[removeInd] <- NA
-      newData$afterP90Value[removeInd] <- NA
-    }
-
-  }
-
-  return(newData)
-}
-
 
 exportAttrition <- function(
     executionPath,
