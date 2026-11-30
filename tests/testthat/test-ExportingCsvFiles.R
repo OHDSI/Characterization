@@ -372,6 +372,40 @@ test_that("removeRedundant", {
 
 })
 
+test_that("results censoring rules reject invalid conditions and column names", {
+  rulesFile <- withr::local_tempfile(fileext = ".csv")
+  header <- "table_name,count_columns,censor_when,blank_columns,blank_when"
+
+  writeLines(c(header, "target_covariates,sum_value,unknown,average_value,rule_matches"), rulesFile)
+  testthat::expect_error(loadResultsCensoringRules(rulesFile), "expected count columns and a valid censor_when")
+
+  writeLines(c(header, "target_covariates,sum_value,below_minimum,typo,rule_matches"), rulesFile)
+  testthat::expect_error(loadResultsCensoringRules(rulesFile), "unknown columns: typo")
+
+  writeLines(c(
+    header,
+    paste0(
+      "dechallenge_rechallenge,dechallenge_fail|dechallenge_success,nonzero_below_minimum,",
+      "pct_dechallenge_fail,post_censor_count_negative"
+    )
+  ), rulesFile)
+  testthat::expect_error(loadResultsCensoringRules(rulesFile), "invalid blank_when")
+})
+
+test_that("SQL export reports a missing count required for censoring", {
+  andromeda <- Andromeda::andromeda()
+  withr::defer(Andromeda::close(andromeda))
+  andromeda$targetCovariates <- data.frame(averageValue = 0.5)
+  csvFile <- withr::local_tempfile(fileext = ".csv")
+
+  testthat::expect_error(
+    exportTableToCsvWithSql(andromeda, "targetCovariates", csvFile, minCellCount = 5, jobName = "job_1"),
+    "Cannot censor targetCovariates from job job_1: missing count columns: sum_value",
+    fixed = TRUE
+  )
+  testthat::expect_false(file.exists(csvFile))
+})
+
 test_that("exportAndromedaSubfilesToCsv censors each table", {
 
   executionPath <- file.path(tempdir(), "censorJobs")

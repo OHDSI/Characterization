@@ -57,89 +57,86 @@ confirmExport <- function(outputDirectory){
   utils::write.table(x = '', file = file.path(outputDirectory,'export-complete.txt'))
 }
 
-# How each table is censored in the csv export. A rule censors its count
-# columns to -minCellCount when they are below minCellCount and blanks the
-# columns calculated from them.
-#   columns: count columns. A row is censored when any of them meets the test
-#   test:    "lt"         value < minCellCount
-#            "ltNotZero"  value < minCellCount and value != 0
-#            "ltPositive" value < minCellCount and value > 0
-#   blank:   columns set to NA for censored rows
-censorRule <- function(columns, test, blank = character()) {
-  list(columns = columns, test = test, blank = blank)
-}
-
-continuousStatColumns <- function(prefix = "") {
-  stats <- c(
-    "MinValue", "MaxValue", "AverageValue", "StandardDeviation", "MedianValue",
-    "P10Value", "P25Value", "P75Value", "P90Value"
-  )
-  if (prefix == "") {
-    stats <- paste0(tolower(substring(stats, 1, 1)), substring(stats, 2))
+# Each CSV row defines a rule. When any of its pipe-separated count columns
+# meets the test, all counts in that rule are replaced with -minCellCount.
+# Dependent columns are blanked when the rule matches or when the single
+# count remains negative after censoring, as specified by blank_when.
+loadResultsCensoringRules <- function(
+    rulesFile = system.file("settings", "resultsCensoringRules.csv",
+                            package = "Characterization", mustWork = TRUE)
+) {
+  rules <- utils::read.csv(rulesFile, colClasses = "character", na.strings = character())
+  requiredFields <- c("table_name", "count_columns", "censor_when", "blank_columns", "blank_when")
+  if (nrow(rules) == 0L || !setequal(names(rules), requiredFields) || anyDuplicated(names(rules))) {
+    stop("resultsCensoringRules.csv must contain rules with columns: ",
+         paste(requiredFields, collapse = ", "), call. = FALSE)
   }
-  paste0(prefix, stats)
+
+  spec <- utils::read.csv(
+    system.file("settings", "resultsDataModelSpecification.csv",
+                package = "Characterization", mustWork = TRUE)
+  )
+  schema <- split(spec$column_name, spec$table_name)
+
+  countColumns <- strsplit(rules$count_columns, "|", fixed = TRUE)
+  blankColumns <- strsplit(rules$blank_columns, "|", fixed = TRUE)
+  parsedRules <- lapply(seq_len(nrow(rules)), function(i) {
+    table <- rules$table_name[[i]]
+    counts <- countColumns[[i]]
+    blank <- blankColumns[[i]]
+    censorWhen <- rules$censor_when[[i]]
+    blankWhen <- rules$blank_when[[i]]
+    context <- sprintf("resultsCensoringRules.csv row %d (%s): ", i + 1L, table)
+
+    if (!table %in% names(schema)) {
+      stop(context, "unknown table", call. = FALSE)
+    }
+    if (!length(counts) || !censorWhen %in% c(
+      "below_minimum", "nonzero_below_minimum", "positive_below_minimum"
+    )) {
+      stop(context, "expected count columns and a valid censor_when", call. = FALSE)
+    }
+    validBlankWhen <- if (length(blank)) c("rule_matches", "post_censor_count_negative") else ""
+    if (!blankWhen %in% validBlankWhen ||
+        (blankWhen == "post_censor_count_negative" && length(counts) != 1L)) {
+      stop(context, "invalid blank_when for the specified count and blank columns", call. = FALSE)
+    }
+    unknownColumns <- setdiff(c(counts, blank), schema[[table]])
+    if (length(unknownColumns)) {
+      stop(context, "unknown columns: ", paste(unknownColumns, collapse = ", "), call. = FALSE)
+    }
+    list(countColumns = counts, censorWhen = censorWhen, blankColumns = blank, blankWhen = blankWhen)
+  })
+
+  rulesByTable <- split(parsedRules, rules$table_name)
+  for (table in names(rulesByTable)) {
+    counts <- unlist(lapply(rulesByTable[[table]], `[[`, "countColumns"), use.names = FALSE)
+    blank <- unlist(lapply(rulesByTable[[table]], `[[`, "blankColumns"), use.names = FALSE)
+    if (anyDuplicated(counts) || any(counts %in% blank)) {
+      stop("resultsCensoringRules.csv: overlapping count rules for ", table, call. = FALSE)
+    }
+  }
+  return(rulesByTable)
 }
 
-csvCensorRules <- list(
-  targetCovariates = list(
-    censorRule("sumValue", "lt", "averageValue")
-  ),
-  targetCovariatesContinuous = list(
-    censorRule("countValue", "lt", continuousStatColumns())
-  ),
-  riskFactorCovariates = list(
-    censorRule("caseSumValue", "ltPositive", "caseAverageValue"),
-    censorRule("nonCaseSumValue", "ltPositive", "nonCaseAverageValue")
-  ),
-  riskFactorCovariatesContinuous = list(
-    censorRule("caseCountValue", "ltPositive", continuousStatColumns("case")),
-    censorRule("nonCaseCountValue", "ltPositive", continuousStatColumns("nonCase"))
-  ),
-  caseSeriesCovariates = list(
-    censorRule("beforeSumValue", "ltNotZero", "beforeAverageValue"),
-    censorRule("duringSumValue", "ltNotZero", "duringAverageValue"),
-    censorRule("afterSumValue", "ltNotZero", "afterAverageValue")
-  ),
-  caseSeriesCovariatesContinuous = list(
-    censorRule("beforeCountValue", "ltPositive", continuousStatColumns("before")),
-    censorRule("duringCountValue", "ltPositive", continuousStatColumns("during")),
-    censorRule("afterCountValue", "ltPositive", continuousStatColumns("after"))
-  ),
-  timeToEvent = list(
-    censorRule("numEvents", "ltNotZero")
-  ),
-  dechallengeRechallenge = list(
-    censorRule("numExposureEras", "ltNotZero"),
-    censorRule("numPersonsExposed", "ltNotZero"),
-    censorRule("numCases", "ltNotZero"),
-    censorRule("dechallengeAttempt", "ltNotZero", "pctDechallengeAttempt"),
-    censorRule(
-      c("dechallengeFail", "dechallengeSuccess"), "ltNotZero",
-      c("pctDechallengeFail", "pctDechallengeSuccess")
-    ),
-    censorRule("rechallengeAttempt", "ltNotZero", "pctRechallengeAttempt"),
-    censorRule(
-      c("rechallengeFail", "rechallengeSuccess"), "ltNotZero",
-      c("pctRechallengeFail", "pctRechallengeSuccess")
-    )
-  ),
-  incidenceSummary = list(
-    censorRule("personsAtRiskPe", "ltNotZero"),
-    censorRule("personsAtRisk", "ltNotZero"),
-    censorRule("personOutcomesPe", "ltNotZero"),
-    censorRule("personOutcomes", "ltNotZero"),
-    censorRule("outcomesPe", "ltNotZero"),
-    censorRule("outcomes", "ltNotZero")
-  )
-)
+# Resolve the CSV's snake-case names to the stored DuckDB column names.
+bindCensoringRules <- function(rules, sourceColumns, tableName, jobName) {
+  rules <- Filter(function(rule) {
+    any(c(rule$countColumns, rule$blankColumns) %in% names(sourceColumns))
+  }, rules)
 
-# incidence rates are blanked when the censored count they come from is negative
-csvBlankWhenCensoredNegative <- list(
-  incidenceSummary = c(
-    incidenceRateP100py = "outcomes",
-    incidenceProportionP100p = "personOutcomes"
-  )
-)
+  lapply(rules, function(rule) {
+    missingCounts <- setdiff(rule$countColumns, names(sourceColumns))
+    if (length(missingCounts)) {
+      context <- if (is.null(jobName)) tableName else sprintf("%s from job %s", tableName, jobName)
+      stop("Cannot censor ", context, ": missing count columns: ",
+           paste(missingCounts, collapse = ", "), call. = FALSE)
+    }
+    rule$countColumns <- unname(sourceColumns[rule$countColumns])
+    rule$blankColumns <- unname(sourceColumns[intersect(rule$blankColumns, names(sourceColumns))])
+    rule
+  })
+}
 
 # columns written with a fixed 10 decimals
 csvFixedDecimalColumns <- list(
@@ -149,19 +146,18 @@ csvFixedDecimalColumns <- list(
 # builds the SQL expression that exports one column. The output mirrors the R
 # export: counts as integers, rates with a fixed 10 decimals, censoring applied
 # before the rates that depend on it are blanked.
-csvColumnExpression <- function(tableName, columnName, columnType, minCellCount) {
+csvColumnExpression <- function(tableName, columnName, columnType, minCellCount, rules) {
   quote <- function(column) paste0('"', column, '"')
   quoted <- quote(columnName)
   minValue <- format(minCellCount, scientific = FALSE, trim = TRUE)
-  rules <- csvCensorRules[[tableName]]
 
   testSql <- function(column, test) {
     q <- quote(column)
     switch(
       test,
-      lt = sprintf("%s < %s", q, minValue),
-      ltNotZero = sprintf("%s < %s AND %s <> 0", q, minValue, q),
-      ltPositive = sprintf("%s < %s AND %s > 0", q, minValue, q)
+      below_minimum = sprintf("%s < %s", q, minValue),
+      nonzero_below_minimum = sprintf("%s < %s AND %s <> 0", q, minValue, q),
+      positive_below_minimum = sprintf("%s < %s AND %s > 0", q, minValue, q)
     )
   }
 
@@ -169,27 +165,23 @@ csvColumnExpression <- function(tableName, columnName, columnType, minCellCount)
   ruleCondition <- function(rule) {
     paste0(
       "(",
-      paste0("(", vapply(rule$columns, testSql, character(1), test = rule$test), ")", collapse = " OR "),
+      paste0(
+        "(", vapply(rule$countColumns, testSql, character(1), test = rule$censorWhen), ")",
+        collapse = " OR "
+      ),
       ")"
     )
   }
 
-  # the count column after censoring
-  censoredCountSql <- function(column) {
-    for (rule in rules) {
-      if (column %in% rule$columns) {
-        return(sprintf(
-          "CASE WHEN %s THEN -%s ELSE %s END",
-          ruleCondition(rule), minValue, quote(column)
-        ))
-      }
-    }
-    quote(column)
+  # The count column after censoring, before the export cast.
+  censoredCountSql <- function(column, rule) {
+    sprintf("CASE WHEN %s THEN -%s ELSE %s END", ruleCondition(rule), minValue, quote(column))
   }
 
-  isCensoredCount <- any(vapply(rules, function(rule) columnName %in% rule$columns, logical(1)))
-  if (isCensoredCount) {
-    return(sprintf("CAST(%s AS BIGINT)", censoredCountSql(columnName)))
+  for (rule in rules) {
+    if (columnName %in% rule$countColumns) {
+      return(sprintf("CAST(%s AS BIGINT)", censoredCountSql(columnName, rule)))
+    }
   }
 
   if (columnType %in% c("DOUBLE", "FLOAT")) {
@@ -208,13 +200,14 @@ csvColumnExpression <- function(tableName, columnName, columnType, minCellCount)
 
   blankConditions <- character()
   for (rule in rules) {
-    if (columnName %in% rule$blank) {
-      blankConditions <- c(blankConditions, ruleCondition(rule))
+    if (columnName %in% rule$blankColumns) {
+      condition <- if (rule$blankWhen == "post_censor_count_negative") {
+        sprintf("%s < 0", censoredCountSql(rule$countColumns, rule))
+      } else {
+        ruleCondition(rule)
+      }
+      blankConditions <- c(blankConditions, condition)
     }
-  }
-  sourceColumn <- csvBlankWhenCensoredNegative[[tableName]][columnName]
-  if (!is.null(sourceColumn) && !is.na(sourceColumn)) {
-    blankConditions <- c(blankConditions, sprintf("%s < 0", censoredCountSql(sourceColumn)))
   }
   if (length(blankConditions) > 0) {
     value <- sprintf(
@@ -250,11 +243,20 @@ exportTableToCsvWithSql <- function(
     andromeda,
     tableName,
     csvFile,
-    minCellCount = 0
+    minCellCount = 0,
+    censorRules = loadResultsCensoringRules(),
+    jobName = NULL
 ){
   columns <- DBI::dbGetQuery(
     andromeda,
     sprintf("DESCRIBE %s", DBI::dbQuoteIdentifier(andromeda, tableName))
+  )
+  exportNames <- SqlRender::camelCaseToSnakeCase(columns$column_name)
+  rules <- bindCensoringRules(
+    censorRules[[SqlRender::camelCaseToSnakeCase(tableName)]],
+    stats::setNames(columns$column_name, exportNames),
+    tableName,
+    jobName
   )
   selectColumns <- vapply(
     seq_len(nrow(columns)),
@@ -265,9 +267,10 @@ exportTableToCsvWithSql <- function(
           tableName = tableName,
           columnName = columns$column_name[i],
           columnType = columns$column_type[i],
-          minCellCount = minCellCount
+          minCellCount = minCellCount,
+          rules = rules
         ),
-        SqlRender::camelCaseToSnakeCase(columns$column_name[i])
+        exportNames[i]
       )
     },
     character(1)
@@ -306,6 +309,7 @@ exportAndromedaSubfilesToCsv <- function(
                        "tarDef", "ageGroupDef", "subgroupDef", "targetOutcomeRef",
                        "rechallengeFailCaseSeries", "dechallengeRechallenge")
 ){
+  censorRules <- loadResultsCensoringRules()
 
   if(!dir.exists(outputFolder)){
     message('Creating outputFolder directory')
@@ -367,7 +371,9 @@ exportAndromedaSubfilesToCsv <- function(
             andromeda = andromeda,
             tableName = table,
             csvFile = file.path(outputFolder, paste0(csvFilePrefix, tableToExport, ".csv")),
-            minCellCount = minCellCount
+            minCellCount = minCellCount,
+            censorRules = censorRules,
+            jobName = folderName
           )
           message(paste0(
             'Finished exporting table ', table, ': ',
