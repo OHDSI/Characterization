@@ -49,12 +49,16 @@ saveCharacterizationAndromeda <- function(
 }
 
 
-checkExport <- function(outputDirectory){
-  return(file.exists(file.path(outputDirectory,'export-complete.txt')))
+exportMarkerFile <- function(outputDirectory) {
+  file.path(outputDirectory, "export-complete.txt")
 }
 
-confirmExport <- function(outputDirectory){
-  utils::write.table(x = '', file = file.path(outputDirectory,'export-complete.txt'))
+checkExport <- function(outputDirectory) {
+  file.exists(exportMarkerFile(outputDirectory))
+}
+
+confirmExport <- function(outputDirectory) {
+  utils::write.table(x = "", file = exportMarkerFile(outputDirectory))
 }
 
 # Each CSV row defines a rule. When any of its pipe-separated count columns
@@ -138,21 +142,15 @@ bindCensoringRules <- function(rules, sourceColumns, tableName, jobName) {
   })
 }
 
-# columns written with a fixed 10 decimals
-csvFixedDecimalColumns <- list(
-  incidenceSummary = c("incidenceRateP100py", "incidenceProportionP100p")
-)
-
-# builds the SQL expression that exports one column. The output mirrors the R
-# export: counts as integers, rates with a fixed 10 decimals, censoring applied
-# before the rates that depend on it are blanked.
-csvColumnExpression <- function(tableName, columnName, columnType, minCellCount, rules) {
-  quote <- function(column) paste0('"', column, '"')
-  quoted <- quote(columnName)
-  minValue <- format(minCellCount, scientific = FALSE, trim = TRUE)
+# Build the SQL projection for one column, preserving native precision for
+# incidence rates and applying the censoring rules before writing the CSV.
+csvColumnExpression <- function(
+    columnName, columnType, quotedNames, minValue, censoredValue, rules, keepNumeric
+) {
+  quoted <- quotedNames[[columnName]]
 
   testSql <- function(column, test) {
-    q <- quote(column)
+    q <- quotedNames[[column]]
     switch(
       test,
       below_minimum = sprintf("%s < %s", q, minValue),
@@ -175,7 +173,7 @@ csvColumnExpression <- function(tableName, columnName, columnType, minCellCount,
 
   # The count column after censoring, before the export cast.
   censoredCountSql <- function(column, rule) {
-    sprintf("CASE WHEN %s THEN -%s ELSE %s END", ruleCondition(rule), minValue, quote(column))
+    sprintf("CASE WHEN %s THEN %s ELSE %s END", ruleCondition(rule), censoredValue, quotedNames[[column]])
   }
 
   for (rule in rules) {
@@ -184,18 +182,13 @@ csvColumnExpression <- function(tableName, columnName, columnType, minCellCount,
     }
   }
 
-  if (columnType %in% c("DOUBLE", "FLOAT")) {
-    if (columnName %in% csvFixedDecimalColumns[[tableName]]) {
-      value <- sprintf("printf('%%.10f', %s)", quoted)
-    } else {
-      # whole numbers are written without a decimal part, as format() does in R
-      value <- sprintf(
-        "CASE WHEN %s = floor(%s) AND abs(%s) < 1e15 THEN CAST(CAST(%s AS BIGINT) AS VARCHAR) ELSE CAST(%s AS VARCHAR) END",
-        quoted, quoted, quoted, quoted, quoted
-      )
-    }
-  } else {
-    value <- quoted
+  value <- quoted
+  if (!keepNumeric && columnType %in% c("DOUBLE", "FLOAT")) {
+    # Whole numbers, including IDs stored as doubles, are written without a decimal part.
+    value <- sprintf(
+      "CASE WHEN %s = floor(%s) AND abs(%s) < 1e15 THEN CAST(CAST(%s AS BIGINT) AS VARCHAR) ELSE CAST(%s AS VARCHAR) END",
+      quoted, quoted, quoted, quoted, quoted
+    )
   }
 
   blankConditions <- character()
@@ -219,72 +212,123 @@ csvColumnExpression <- function(tableName, columnName, columnType, minCellCount,
 }
 
 appendFileContents <- function(from, to, chunkBytes = 64 * 1024^2) {
+  expectedSize <- sum(file.size(c(to, from)))
   input <- file(from, "rb")
+  on.exit(close(input))
   output <- file(to, "ab")
-  on.exit({
-    close(input)
-    close(output)
-  })
-  repeat {
-    bytes <- readBin(input, what = "raw", n = chunkBytes)
-    if (length(bytes) == 0) {
-      break
+  tryCatch({
+    repeat {
+      bytes <- readBin(input, what = "raw", n = chunkBytes)
+      if (length(bytes) == 0L) {
+        break
+      }
+      writeBin(bytes, output)
     }
-    writeBin(bytes, output)
+  }, finally = close(output))
+
+  if (!isTRUE(file.size(to) == expectedSize)) {
+    stop("Could not append the complete CSV part to ", to, call. = FALSE)
   }
   invisible(TRUE)
 }
 
 # Exports an Andromeda table to csv using a single DuckDB COPY, so rows are
 # streamed from DuckDB to disk and never loaded into R. If the csv already
-# exists (results from an earlier job folder), the rows are appended without a
-# second header.
+# exists, match its column order and append the rows without a second header.
 exportTableToCsvWithSql <- function(
     andromeda,
     tableName,
     csvFile,
     minCellCount = 0,
     censorRules = loadResultsCensoringRules(),
-    jobName = NULL
+    jobName = NULL,
+    expectedColumns = NULL
 ){
+  checkmate::assertNumber(minCellCount, finite = TRUE)
+  minValue <- DBI::dbQuoteLiteral(andromeda, minCellCount)
+  censoredValue <- DBI::dbQuoteLiteral(andromeda, -minCellCount)
+  quotedTable <- DBI::dbQuoteIdentifier(andromeda, tableName)
   columns <- DBI::dbGetQuery(
     andromeda,
-    sprintf("DESCRIBE %s", DBI::dbQuoteIdentifier(andromeda, tableName))
+    sprintf("DESCRIBE %s", quotedTable)
   )
+  exportTableName <- SqlRender::camelCaseToSnakeCase(tableName)
   exportNames <- SqlRender::camelCaseToSnakeCase(columns$column_name)
+  context <- if (is.null(jobName)) tableName else sprintf("%s from job %s", tableName, jobName)
+  duplicateNames <- unique(exportNames[duplicated(exportNames)])
+  if (length(duplicateNames)) {
+    stop("Cannot export ", context, ": duplicate CSV columns: ",
+         paste(duplicateNames, collapse = ", "), call. = FALSE)
+  }
+
+  appendToExisting <- file.exists(csvFile)
+  if (appendToExisting && is.null(expectedColumns)) {
+    stop("Cannot append ", context, ": the existing CSV column order is required", call. = FALSE)
+  }
+  if (!is.null(expectedColumns)) {
+    missing <- setdiff(expectedColumns, exportNames)
+    extra <- setdiff(exportNames, expectedColumns)
+    if (length(missing) || length(extra)) {
+      stop(
+        "Cannot append ", context, ": incompatible CSV columns (missing: ",
+        if (length(missing)) toString(missing) else "none",
+        "; extra: ", if (length(extra)) toString(extra) else "none", ")",
+        call. = FALSE
+      )
+    }
+    columns <- columns[match(expectedColumns, exportNames), , drop = FALSE]
+    exportNames <- expectedColumns
+  }
+
   rules <- bindCensoringRules(
-    censorRules[[SqlRender::camelCaseToSnakeCase(tableName)]],
+    censorRules[[exportTableName]],
     stats::setNames(columns$column_name, exportNames),
     tableName,
     jobName
   )
+  quotedNames <- stats::setNames(
+    as.character(DBI::dbQuoteIdentifier(andromeda, columns$column_name)),
+    columns$column_name
+  )
+  quotedAliases <- DBI::dbQuoteIdentifier(andromeda, exportNames)
+  keepNumeric <- exportTableName == "incidence_summary" &
+    exportNames %in% c("incidence_rate_p_100py", "incidence_proportion_p_100p")
+
   selectColumns <- vapply(
     seq_len(nrow(columns)),
     function(i) {
       sprintf(
         "%s AS %s",
         csvColumnExpression(
-          tableName = tableName,
           columnName = columns$column_name[i],
           columnType = columns$column_type[i],
-          minCellCount = minCellCount,
-          rules = rules
+          quotedNames = quotedNames,
+          minValue = minValue,
+          censoredValue = censoredValue,
+          rules = rules,
+          keepNumeric = keepNumeric[i]
         ),
-        exportNames[i]
+        quotedAliases[i]
       )
     },
     character(1)
   )
 
-  appendToExisting <- file.exists(csvFile)
-  targetFile <- if (appendToExisting) paste0(csvFile, ".part") else csvFile
-  on.exit(if (appendToExisting) unlink(targetFile), add = TRUE)
+  targetFile <- csvFile
+  if (appendToExisting) {
+    targetFile <- tempfile(".part-", tmpdir = dirname(csvFile), fileext = ".csv")
+    on.exit(unlink(targetFile, expand = FALSE), add = TRUE)
+  }
+  targetPath <- file.path(
+    normalizePath(dirname(targetFile), winslash = "/", mustWork = TRUE),
+    basename(targetFile)
+  )
 
   sql <- sprintf(
-    "COPY (SELECT %s FROM %s) TO '%s' (FORMAT CSV, HEADER %s)",
+    "COPY (SELECT %s FROM %s) TO %s (FORMAT CSV, HEADER %s)",
     paste(selectColumns, collapse = ", "),
-    DBI::dbQuoteIdentifier(andromeda, tableName),
-    gsub("'", "''", normalizePath(targetFile, winslash = "/", mustWork = FALSE)),
+    quotedTable,
+    DBI::dbQuoteString(andromeda, targetPath),
     if (appendToExisting) "false" else "true"
   )
   rowsWritten <- DBI::dbExecute(andromeda, sql)
@@ -292,7 +336,7 @@ exportTableToCsvWithSql <- function(
   if (appendToExisting) {
     appendFileContents(from = targetFile, to = csvFile)
   }
-  return(invisible(rowsWritten))
+  invisible(list(rowsWritten = rowsWritten, columns = exportNames))
 }
 
 # this function exports Andromeda tables to csv results
@@ -311,21 +355,28 @@ exportAndromedaSubfilesToCsv <- function(
 ){
   censorRules <- loadResultsCensoringRules()
 
-  if(!dir.exists(outputFolder)){
-    message('Creating outputFolder directory')
-    dir.create(outputFolder, recursive = TRUE)
-  } else{
-    message('Removing any existing results in outputFolder directory')
-    tableName <- SqlRender::camelCaseToSnakeCase(tablesToExport)
-    for(tbl in tableName){
-      if(file.exists(file.path(outputFolder, paste0(csvFilePrefix,tbl, '.csv')))){
-        message(paste0('Removing old ', paste0(csvFilePrefix,tbl, '.csv')))
-        file.remove(file.path(outputFolder, paste0(csvFilePrefix,tbl, '.csv')))
-      }
-    }
+  if (!dir.exists(outputFolder) && !dir.create(outputFolder, recursive = TRUE)) {
+    stop("Cannot create export directory: ", outputFolder, call. = FALSE)
+  }
+  marker <- exportMarkerFile(outputFolder)
+  if (file.exists(marker) && !file.remove(marker)) {
+    stop("Cannot invalidate the previous export marker: ", marker, call. = FALSE)
   }
 
-  csvTrackerFile <- file.path(outputFolder,'tracker.rds')
+  # Keep unfinished results on the same volume as the published files.
+  stagingFolder <- tempfile(".csv-export-", tmpdir = outputFolder)
+  if (!dir.create(stagingFolder)) {
+    stop("Cannot create export staging directory: ", stagingFolder, call. = FALSE)
+  }
+  on.exit(unlink(stagingFolder, recursive = TRUE, expand = FALSE), add = TRUE)
+
+  csvNames <- stats::setNames(
+    paste0(csvFilePrefix, SqlRender::camelCaseToSnakeCase(tablesToExport), ".csv", recycle0 = TRUE),
+    tablesToExport
+  )
+  headers <- list()
+
+  csvTrackerFile <- file.path(stagingFolder, "tracker.rds")
   tracker <- list(
     analysisRefTracker = c(),
     covariateRefTracker = c()
@@ -350,37 +401,30 @@ exportAndromedaSubfilesToCsv <- function(
 
       tryCatch({
         for (table in tablesToExport) {
+          if (is.null(andromeda[[table]])) {
+            next
+          }
 
-        # export to snake case
-        tableToExport <- SqlRender::camelCaseToSnakeCase(table)
+          # removeRedundant updates reference tables in place.
+          removeRedundant(andromeda, table, csvTrackerFile)
 
-        if(!is.null(andromeda[[table]])){
-          # export the table to a csv file
-
-          # remove redundant cov_ref and analysis_ref; removeRedundant updates
-          # andromeda in place, so its result must not be re-assigned here
-          removeRedundant(
-            andromeda = andromeda,
-            tableName = table,
-            csvTrackerFile = csvTrackerFile
-          )
-
-          message(paste0('Exporting table ', table, ' from ', folderName))
+          message("Exporting table ", table, " from ", folderName)
           tableStart <- Sys.time()
-          rowsWritten <- exportTableToCsvWithSql(
+          exported <- exportTableToCsvWithSql(
             andromeda = andromeda,
             tableName = table,
-            csvFile = file.path(outputFolder, paste0(csvFilePrefix, tableToExport, ".csv")),
+            csvFile = file.path(stagingFolder, csvNames[[table]]),
             minCellCount = minCellCount,
             censorRules = censorRules,
-            jobName = folderName
+            jobName = folderName,
+            expectedColumns = headers[[table]]
           )
-          message(paste0(
-            'Finished exporting table ', table, ': ',
-            format(rowsWritten, big.mark = ',', scientific = FALSE, trim = TRUE), ' rows in ',
-            round(as.numeric(difftime(Sys.time(), tableStart, units = 'mins')), 1), ' min'
-          ))
-        }
+          headers[[table]] <- exported$columns
+          message(
+            "Finished exporting table ", table, ": ",
+            format(exported$rowsWritten, big.mark = ",", scientific = FALSE, trim = TRUE), " rows in ",
+            round(as.numeric(difftime(Sys.time(), tableStart, units = "mins")), 1), " min"
+          )
         }
       }, finally = {
         # Close each job result before opening the next one. Otherwise a large
@@ -392,17 +436,28 @@ exportAndromedaSubfilesToCsv <- function(
 
   }
 
-  # add empty csv files for results that are not generated
   addMissingCsvs(
-    outputFolder = outputFolder,
+    outputFolder = stagingFolder,
     tablesToExport = tablesToExport,
     csvFilePrefix = csvFilePrefix
-    )
+  )
 
-  # adding txt file that confirms export completed
-  confirmExport(outputFolder)
+  confirmExport(stagingFolder)
+  filesToPublish <- c(unname(csvNames), basename(csvTrackerFile), basename(marker))
+  stagedFiles <- file.path(stagingFolder, filesToPublish)
+  if (any(!file.exists(stagedFiles))) {
+    stop("Missing staged export files: ", toString(filesToPublish[!file.exists(stagedFiles)]),
+         call. = FALSE)
+  }
+  # Publish the completion marker last so a failed rename leaves the export retryable.
+  for (i in seq_along(stagedFiles)) {
+    target <- file.path(outputFolder, filesToPublish[i])
+    if (!file.rename(stagedFiles[i], target)) {
+      stop("Cannot publish export file: ", target, call. = FALSE)
+    }
+  }
 
-return(invisible(TRUE))
+  invisible(TRUE)
 }
 
 
@@ -413,10 +468,9 @@ addMissingCsvs <- function(
 ){
 
   requiredTables <- SqlRender::camelCaseToSnakeCase(tablesToExport)
-  presentTables <- gsub('.csv', '', gsub(csvFilePrefix, '', dir(outputFolder)))
-
-  if(sum(!requiredTables %in% presentTables) > 0){
-    missingTables <- requiredTables[!requiredTables %in% presentTables]
+  resultPaths <- file.path(outputFolder, paste0(csvFilePrefix, requiredTables, ".csv", recycle0 = TRUE))
+  missingTables <- requiredTables[!file.exists(resultPaths)]
+  if (length(missingTables)) {
     tableDetails <- utils::read.csv(system.file('settings/resultsDataModelSpecification.csv',package = 'Characterization'))
 
     for(missingTable in missingTables){
@@ -426,7 +480,7 @@ addMissingCsvs <- function(
       colnames(df) <- columnNames
 
       utils::write.csv(
-        x = df[-1,],
+        x = df[-1, , drop = FALSE],
         file = file.path(outputFolder, paste0(csvFilePrefix,missingTable , '.csv')),
         row.names = FALSE
         )

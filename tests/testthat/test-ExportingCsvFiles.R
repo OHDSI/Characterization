@@ -222,44 +222,50 @@ test_that("exportAndromedaSubfilesToCsv", {
 })
 
 
+makeExportIncidence <- function(targetId) {
+  data.frame(
+    refId = 1,
+    sourceName = "db",
+    characterizationTargetId = targetId,
+    tarId = 1,
+    subgroupId = 0,
+    outcomeId = c(1, 2, 3),
+    ageGroupId = 1,
+    genderId = 8507,
+    genderName = "MALE",
+    startYear = 2020,
+    personsAtRiskPe = c(100, 3, 0),
+    personsAtRisk = c(100, 3, 0),
+    personDaysPe = c(5000, 300, 0),
+    personDays = c(5000, 300, 0),
+    personOutcomesPe = c(50, 2, 0),
+    personOutcomes = c(50, 2, 0),
+    outcomesPe = c(60, 2, 0),
+    outcomes = c(60, 2, 0),
+    incidenceProportionP100p = c(9.876e-12, 66.6666666667, 0),
+    incidenceRateP100py = c(1.234e-11, 0.6666666667, 0),
+    databaseId = 1,
+    settingId = "s"
+  )
+}
+
 test_that("exportAndromedaSubfilesToCsv exports CohortIncidence tables with SQL", {
 
   executionPath <- file.path(tempdir(), "sqlExportJobs")
-  outputPath <- file.path(tempdir(), "sqlExportResults")
+  outputPath <- file.path(tempdir(), "sqlExportResults'quoted")
   withr::defer(unlink(c(executionPath, outputPath), recursive = TRUE, force = TRUE))
-
-  makeIncidence <- function(targetId) {
-    data.frame(
-      refId = 1,
-      sourceName = "db",
-      characterizationTargetId = targetId,
-      tarId = 1,
-      subgroupId = 0,
-      outcomeId = c(1, 2, 3),
-      ageGroupId = 1,
-      genderId = 8507,
-      genderName = "MALE",
-      startYear = 2020,
-      personsAtRiskPe = c(100, 3, 0),
-      personsAtRisk = c(100, 3, 0),
-      personDaysPe = c(5000, 300, 0),
-      personDays = c(5000, 300, 0),
-      personOutcomesPe = c(50, 2, 0),
-      personOutcomes = c(50, 2, 0),
-      outcomesPe = c(60, 2, 0),
-      outcomes = c(60, 2, 0),
-      incidenceProportionP100p = c(50, 66.6666666667, 0),
-      incidenceRateP100py = c(1.2345678901, 0.6666666667, 0),
-      databaseId = 1,
-      settingId = "s"
-    )
-  }
 
   for (i in 1:2) {
     dir.create(file.path(executionPath, paste0("job_", i)), recursive = TRUE)
     andromeda <- Andromeda::andromeda()
-    andromeda$incidenceSummary <- makeIncidence(i)
-    andromeda$targetDef <- data.frame(refId = 1, characterizationTargetId = i, targetName = paste0("t", i))
+    incidence <- makeExportIncidence(i)
+    target <- data.frame(refId = 1, characterizationTargetId = i, targetName = paste0("t", i))
+    if (i == 2L) {
+      incidence <- incidence[rev(names(incidence))]
+      target <- target[rev(names(target))]
+    }
+    andromeda$incidenceSummary <- incidence
+    andromeda$targetDef <- target
     Andromeda::saveAndromeda(andromeda, file.path(executionPath, paste0("job_", i), "result"))
     Andromeda::close(andromeda)
   }
@@ -276,7 +282,9 @@ test_that("exportAndromedaSubfilesToCsv exports CohortIncidence tables with SQL"
   # one header and 3 rows from each of the two job folders
   testthat::expect_equal(sum(grepl("^ref_id,", lines)), 1)
   testthat::expect_equal(length(lines), 7)
-  testthat::expect_equal(length(readLines(file.path(outputPath, "c_target_def.csv"))), 3)
+  target <- read.csv(file.path(outputPath, "c_target_def.csv"))
+  testthat::expect_equal(target$characterization_target_id, 1:2)
+  testthat::expect_equal(target$target_name, c("t1", "t2"))
 
   result <- read.csv(file.path(outputPath, "c_incidence_summary.csv"))
   testthat::expect_equal(nrow(result), 6)
@@ -286,11 +294,82 @@ test_that("exportAndromedaSubfilesToCsv exports CohortIncidence tables with SQL"
   testthat::expect_equal(result$person_outcomes[1:3], c(50, -5, 0))
   testthat::expect_true(is.na(result$incidence_rate_p_100py[2]))
   testthat::expect_true(is.na(result$incidence_proportion_p_100p[2]))
-  testthat::expect_equal(result$incidence_rate_p_100py[1], 1.2345678901)
-  # counts are written as integers and rates with 10 decimals
+  testthat::expect_equal(result$characterization_target_id, rep(1:2, each = 3L))
+  testthat::expect_identical(result$incidence_rate_p_100py[c(1, 4)], rep(1.234e-11, 2))
+  testthat::expect_identical(result$incidence_proportion_p_100p[c(1, 4)], rep(9.876e-12, 2))
+  # Counts are still written as integers.
   testthat::expect_true(grepl(",5000,", lines[2], fixed = TRUE))
-  testthat::expect_true(grepl("1.2345678901", lines[2], fixed = TRUE))
 
+})
+
+test_that("incompatible job columns leave the previous files intact and allow a retry", {
+  executionPath <- withr::local_tempdir()
+  outputPath <- withr::local_tempdir()
+  writeJob <- function(name, data) {
+    path <- file.path(executionPath, name)
+    if (!dir.exists(path)) dir.create(path)
+    andromeda <- Andromeda::andromeda()
+    on.exit(Andromeda::close(andromeda))
+    andromeda$targetDef <- data
+    Andromeda::saveAndromeda(andromeda, file.path(path, "result"), overwrite = TRUE)
+  }
+  export <- function() {
+    exportAndromedaSubfilesToCsv(executionPath, outputPath, tablesToExport = "targetDef")
+  }
+  csvFile <- file.path(outputPath, "c_target_def.csv")
+
+  writeJob("job_1", data.frame(refId = 1L, targetName = "first"))
+  writeJob("job_2", data.frame(refId = 2L, targetName = "second"))
+  export()
+  testthat::expect_true(checkExport(outputPath))
+  previous <- readLines(csvFile)
+
+  writeJob("job_2", data.frame(refId = 3L, sourceName = "incompatible"))
+  testthat::expect_error(
+    export(),
+    "Cannot append targetDef from job job_2: incompatible CSV columns (missing: target_name; extra: source_name)",
+    fixed = TRUE
+  )
+  testthat::expect_false(checkExport(outputPath))
+  testthat::expect_identical(readLines(csvFile), previous)
+  testthat::expect_length(list.files(outputPath, pattern = "^\\.csv-export-", all.files = TRUE), 0L)
+
+  writeJob("job_2", data.frame(targetName = "retried", refId = 3L))
+  export()
+  testthat::expect_true(checkExport(outputPath))
+  testthat::expect_equal(read.csv(csvFile), data.frame(ref_id = c(1L, 3L), target_name = c("first", "retried")))
+})
+
+test_that("small incidence rates survive the results database upload", {
+  testthat::skip_if_not_installed("RSQLite")
+  outputPath <- withr::local_tempdir()
+  andromeda <- Andromeda::andromeda()
+  withr::defer(Andromeda::close(andromeda))
+  andromeda$incidenceSummary <- makeExportIncidence(1)
+  exportTableToCsvWithSql(
+    andromeda, "incidenceSummary", file.path(outputPath, "c_incidence_summary.csv"), minCellCount = 5
+  )
+
+  details <- createSqliteDatabase(outputPath)
+  connection <- DatabaseConnector::connect(details)
+  withr::defer(DatabaseConnector::disconnect(connection))
+  spec <- utils::read.csv(system.file("settings", "resultsDataModelSpecification.csv", package = "Characterization"))
+  spec <- spec[spec$table_name == "incidence_summary", ]
+  DBI::dbExecute(connection, paste0(
+    "CREATE TABLE c_incidence_summary (", paste(spec$column_name, spec$data_type, collapse = ", "), ")"
+  ))
+  insertResultsToDatabase(details, "main", outputPath, includedFiles = "incidence_summary")
+
+  result <- DBI::dbGetQuery(
+    connection,
+    paste(
+      "SELECT outcomes, incidence_rate_p_100py, incidence_proportion_p_100p",
+      "FROM c_incidence_summary ORDER BY outcome_id"
+    )
+  )
+  testthat::expect_equal(as.numeric(result$outcomes), c(60, -5, 0))
+  testthat::expect_identical(result$incidence_rate_p_100py, c(1.234e-11, NA_real_, 0))
+  testthat::expect_identical(result$incidence_proportion_p_100p, c(9.876e-12, NA_real_, 0))
 })
 
 
