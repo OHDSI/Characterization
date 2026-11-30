@@ -57,6 +57,47 @@ confirmExport <- function(outputDirectory){
   utils::write.table(x = '', file = file.path(outputDirectory,'export-complete.txt'))
 }
 
+# Andromeda::batchApply sends the full query and the DuckDB driver materializes
+# the whole result before fetching, which exhausts memory on very large tables.
+# This pages through the stored table in rowid ranges so only one batch is ever
+# read into R.
+batchApplyByRowId <- function(
+    tbl,
+    fun,
+    batchSize = 100000
+){
+  connection <- dbplyr::remote_con(tbl)
+  tableName <- dbplyr::remote_name(tbl)
+  if (is.null(tableName)) {
+    stop("batchApplyByRowId requires a table stored in Andromeda")
+  }
+  quotedName <- DBI::dbQuoteIdentifier(connection, as.character(tableName))
+
+  range <- DBI::dbGetQuery(
+    connection,
+    paste0("SELECT MIN(rowid) AS min_id, MAX(rowid) AS max_id FROM ", quotedName)
+  )
+  if (is.na(range$min_id)) {
+    return(invisible(list()))
+  }
+
+  output <- list()
+  start <- as.numeric(range$min_id)
+  lastId <- as.numeric(range$max_id)
+  while (start <= lastId) {
+    batch <- DBI::dbGetQuery(
+      connection,
+      sprintf(
+        "SELECT * FROM %s WHERE rowid >= %.0f AND rowid < %.0f",
+        quotedName, start, start + batchSize
+      )
+    )
+    output[[length(output) + 1]] <- fun(batch)
+    start <- start + batchSize
+  }
+  invisible(output)
+}
+
 # this function exports Andromeda tables to csv results
 exportAndromedaSubfilesToCsv <- function(
     executionPath,
@@ -140,7 +181,7 @@ exportAndromedaSubfilesToCsv <- function(
             batchCounter <- 0
             rowsWritten <- 0
             totalBatches <- ceiling(rowCount / batchSize)
-            Andromeda::batchApply(
+            batchApplyByRowId(
               tbl = andromeda[[table]],
               fun = function(data) {
 
